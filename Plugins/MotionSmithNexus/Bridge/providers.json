@@ -1,0 +1,325 @@
+{
+  "schema_version": 1,
+  "max_workers": 4,
+  "job_timeout_seconds": 900,
+  "providers": [
+    {
+      "id": "codex",
+      "label": "Codex",
+      "transport": "codex",
+      "executable": "",
+      "enabled": true
+    },
+    {
+      "id": "claude",
+      "label": "Claude Code",
+      "transport": "claude",
+      "executable": "",
+      "enabled": true
+    },
+    {
+      "id": "browser.chatgpt",
+      "label": "ChatGPT Browser",
+      "transport": "relay",
+      "enabled": true,
+      "models": [
+        {
+          "id": "GPT-6.1 Sol",
+          "label": "GPT-6.1 Sol",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "GPT-6 Astra",
+          "label": "GPT-6 Astra",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "GPT-6 Sol",
+          "label": "GPT-6 Sol",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "GPT-6 Luna",
+          "label": "GPT-6 Luna",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "GPT-5.6 Sol",
+          "label": "GPT-5.6 Sol",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "GPT-5.6 Terra",
+          "label": "GPT-5.6 Terra",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "GPT-5.6 Luna",
+          "label": "GPT-5.6 Luna",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "browser.claude",
+      "label": "Claude Browser",
+      "transport": "relay",
+      "enabled": true,
+      "models": [
+        {
+          "id": "Haiku 4.5",
+          "label": "Haiku 4.5",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "Sonnet 5",
+          "label": "Sonnet 5",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "Opus 5",
+          "label": "Opus 5",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "Fable 5",
+          "label": "Fable 5",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "Opus 4.8",
+          "label": "Opus 4.8",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "Opus 4.7",
+          "label": "Opus 4.7",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "Opus 4.6",
+          "label": "Opus 4.6",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "Sonnet 4.6",
+          "label": "Sonnet 4.6",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "browser.gemini",
+      "label": "Gemini Browser",
+      "transport": "relay",
+      "enabled": true,
+      "models": [
+        {
+          "id": "Gemini 3.8 Flash",
+          "label": "Gemini 3.8 Flash",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "Gemini 3.7 Flash",
+          "label": "Gemini 3.7 Flash",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "Gemini 3.6 Flash",
+          "label": "Gemini 3.6 Flash",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "Gemini 3.1 Pro",
+          "label": "Gemini 3.1 Pro",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "browser.custom",
+      "label": "Other Browser LLM",
+      "transport": "relay",
+      "enabled": true
+    },
+    {
+      "id": "antigravity",
+      "label": "Antigravity (external connector)",
+      "transport": "relay",
+      "enabled": true,
+      "models": [
+        {
+          "id": "Gemini 3.8 Flash",
+          "label": "Gemini 3.8 Flash",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "Gemini 3.7 Flash",
+          "label": "Gemini 3.7 Flash",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "Gemini 3.6 Flash",
+          "label": "Gemini 3.6 Flash",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "Gemini 3.1 Pro",
+          "label": "Gemini 3.1 Pro",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "Claude Sonnet 4.6 (Thinking)",
+          "label": "Claude Sonnet 4.6 (Thinking)",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "Claude Opus 4.6 (Thinking)",
+          "label": "Claude Opus 4.6 (Thinking)",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "GPT-OSS 120B",
+          "label": "GPT-OSS 120B",
+          "description": "Requested selection; confirm availability and set it in the connected app",
+          "efforts": [
+            "low",
+            "medium",
+            "high"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "external.agent",
+      "label": "Other Agent (external connector)",
+      "transport": "relay",
+      "enabled": true
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>MotionSmith Nexus</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <h1>MOTIONSMITH <span>NEXUS</span></h1>
+  <label for="pairing">Pairing JSON from Unreal</label>
+  <textarea id="pairing" rows="2" spellcheck="false"></textarea>
+  <button id="pair">Pair this chat tab</button>
+  <button id="claim">Get next prompt</button>
+  <label for="prompt">Pending prompt</label>
+  <p id="model-settings"></p>
+  <textarea id="prompt" rows="7" readonly></textarea>
+  <button id="copy">Copy prompt</button>
+  <p>Paste and send it in your chat. Select the finished answer on the page, then return here.</p>
+  <button id="reply">Send selected answer to Unreal</button>
+  <p id="status" role="status">Open your LLM chat tab.</p>
+  <script src="popup.js"></script>
+</body>
+</html>

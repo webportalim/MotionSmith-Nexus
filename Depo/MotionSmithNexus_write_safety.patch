@@ -1,0 +1,674 @@
+diff --git a/Plugins/MotionSmithNexus/Source/MotionSmithNexus/Private/Tools/NexusToolSaveAssets.cpp b/Plugins/MotionSmithNexus/Source/MotionSmithNexus/Private/Tools/NexusToolSaveAssets.cpp
+--- a/Plugins/MotionSmithNexus/Source/MotionSmithNexus/Private/Tools/NexusToolSaveAssets.cpp
++++ b/Plugins/MotionSmithNexus/Source/MotionSmithNexus/Private/Tools/NexusToolSaveAssets.cpp
+@@ -1,7 +1,7 @@
+ #include "Tools/NexusToolSaveAssets.h"
++#include "Bridge/NexusSettings.h"
+ #include "Editor.h"
+ #include "FileHelpers.h"
+-#include "UObject/UObjectIterator.h"
+ #include "UObject/Package.h"
+ #include "Misc/PackageName.h"
+ #include "Dom/JsonObject.h"
+@@ -16,7 +16,11 @@
+ 
+     TSharedPtr<FJsonObject> PkgProp = MakeShared<FJsonObject>();
+     PkgProp->SetStringField(TEXT("type"), TEXT("array"));
+-    PkgProp->SetStringField(TEXT("description"), TEXT("Optional list of package names or asset paths to save. If empty, saves all dirty packages."));
++    PkgProp->SetNumberField(TEXT("minItems"), 1);
++    PkgProp->SetStringField(TEXT("description"), TEXT("Required non-empty list of explicit package names or asset paths. Only these packages may be saved; use get_dirty_packages first to discover candidates."));
++    TSharedPtr<FJsonObject> PackageItem = MakeShared<FJsonObject>();
++    PackageItem->SetStringField(TEXT("type"), TEXT("string"));
++    PkgProp->SetObjectField(TEXT("items"), PackageItem);
+     Properties->SetObjectField(TEXT("packages"), PkgProp);
+ 
+     TSharedPtr<FJsonObject> DirtyProp = MakeShared<FJsonObject>();
+@@ -25,113 +29,157 @@
+     Properties->SetObjectField(TEXT("only_if_dirty"), DirtyProp);
+ 
+     Schema->SetObjectField(TEXT("properties"), Properties);
++    Schema->SetArrayField(TEXT("required"), {MakeShared<FJsonValueString>(TEXT("packages"))});
+     return Schema;
+ }
+ 
+-static TArray<UPackage*> CollectPackagesToSave(const TSharedPtr<FJsonObject>& Arguments)
++namespace
+ {
+-    TArray<UPackage*> PackagesToSave;
+-    const TArray<TSharedPtr<FJsonValue>>* PkgsArray = nullptr;
+-    bool bOnlyDirty = true;
++    // Match path boundaries, not raw prefixes: /Game/Allowed must not match /Game/AllowedOther.
++    bool IsAllowedSavePackage(const FString& PackageName)
++    {
++        if (!FPackageName::IsValidLongPackageName(PackageName) ||
++            PackageName.StartsWith(TEXT("/Engine/")) || PackageName.StartsWith(TEXT("/Script/")) ||
++            PackageName.StartsWith(TEXT("/Temp/")) || PackageName.StartsWith(TEXT("/Memory/")))
++        {
++            return false;
++        }
+ 
+-    if (Arguments.IsValid())
+-    {
+-        Arguments->TryGetArrayField(TEXT("packages"), PkgsArray);
+-        Arguments->TryGetBoolField(TEXT("only_if_dirty"), bOnlyDirty);
++        for (FString Allowed : GetDefault<UNexusSettings>()->AllowedContentPaths)
++        {
++            Allowed = Allowed.TrimStartAndEnd();
++            while (Allowed.EndsWith(TEXT("/"))) Allowed.LeftChopInline(1);
++            if (!Allowed.IsEmpty() && Allowed.StartsWith(TEXT("/")) &&
++                (PackageName == Allowed || PackageName.StartsWith(Allowed + TEXT("/"))))
++            {
++                return true;
++            }
++        }
++        return false;
+     }
+ 
+-    if (PkgsArray && PkgsArray->Num() > 0)
++    // Shared by preview and execution. Never load packages or enumerate every dirty package.
++    // Reject the whole request when any target is invalid or disallowed (no partial surprises).
++    bool ResolveSavePackages(const TSharedPtr<FJsonObject>& Arguments,
++                             TArray<UPackage*>& OutPackages, bool& bOnlyDirty, FString& OutError)
+     {
+-        for (const TSharedPtr<FJsonValue>& Val : *PkgsArray)
++        const TArray<TSharedPtr<FJsonValue>>* PackageValues = nullptr;
++        bOnlyDirty = true;
++        if (!Arguments.IsValid() || !Arguments->TryGetArrayField(TEXT("packages"), PackageValues) ||
++            !PackageValues || PackageValues->Num() == 0)
+         {
+-            FString PkgStr = Val->AsString().TrimStartAndEnd();
+-            if (PkgStr.IsEmpty()) continue;
++            OutError = TEXT("'packages' must contain explicit package or asset paths; bulk-save is not allowed.");
++            return false;
++        }
++        if (Arguments->HasField(TEXT("only_if_dirty")) &&
++            !Arguments->TryGetBoolField(TEXT("only_if_dirty"), bOnlyDirty))
++        {
++            OutError = TEXT("'only_if_dirty' must be a boolean.");
++            return false;
++        }
+ 
+-            FString PackageName = FPackageName::ObjectPathToPackageName(PkgStr);
+-            UPackage* Pkg = FindPackage(nullptr, *PackageName);
+-            if (!Pkg)
++        for (const TSharedPtr<FJsonValue>& Value : *PackageValues)
++        {
++            if (!Value.IsValid() || Value->Type != EJson::String)
+             {
+-                Pkg = LoadPackage(nullptr, *PackageName, LOAD_None);
++                OutError = TEXT("Every entry in 'packages' must be a non-empty path string.");
++                return false;
++            }
++            const FString RequestedPath = Value->AsString().TrimStartAndEnd();
++            if (RequestedPath.IsEmpty())
++            {
++                OutError = TEXT("Empty package paths are not allowed.");
++                return false;
++            }
++            const FString PackageName = FPackageName::ObjectPathToPackageName(RequestedPath);
++            if (!IsAllowedSavePackage(PackageName))
++            {
++                OutError = FString::Printf(TEXT("Package '%s' is invalid or outside AllowedContentPaths."), *RequestedPath);
++                return false;
+             }
+ 
+-            if (Pkg && (!bOnlyDirty || Pkg->IsDirty()))
++            UPackage* Package = FindPackage(nullptr, *PackageName);
++            if (!Package)
+             {
+-                PackagesToSave.AddUnique(Pkg);
++                OutError = FString::Printf(TEXT("Package '%s' is not loaded. Load it before saving."), *PackageName);
++                return false;
+             }
++            if (!bOnlyDirty || Package->IsDirty()) OutPackages.AddUnique(Package);
+         }
++        return true;
+     }
+-    else
+-    {
+-        for (TObjectIterator<UPackage> It; It; ++It)
+-        {
+-            UPackage* Pkg = *It;
+-            if (Pkg && Pkg->IsDirty() && !Pkg->GetName().StartsWith(TEXT("/Engine/Transient")) && !Pkg->GetName().StartsWith(TEXT("/Temp/")))
+-            {
+-                PackagesToSave.Add(Pkg);
+-            }
+-        }
+-    }
+-
+-    return PackagesToSave;
+ }
+ 
+ FNexusToolResult FNexusToolSaveAssets::Execute(const TSharedPtr<FJsonObject>& Arguments)
+ {
+     check(IsInGameThread());
+-
+     if (!GEditor) return FNexusToolResult::Fail(TEXT("GEditor instance is not available."));
+ 
+-    TArray<UPackage*> PackagesToSave = CollectPackagesToSave(Arguments);
+-    if (PackagesToSave.Num() == 0)
++    TArray<UPackage*> PackagesToSave;
++    bool bOnlyDirty = true;
++    FString Error;
++    if (!ResolveSavePackages(Arguments, PackagesToSave, bOnlyDirty, Error))
++        return FNexusToolResult::Fail(Error);
++
++    if (PackagesToSave.IsEmpty())
+     {
+         TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
+-        Data->SetArrayField(TEXT("saved_packages"), TArray<TSharedPtr<FJsonValue>>());
++        Data->SetArrayField(TEXT("saved_packages"), {});
+         Data->SetNumberField(TEXT("count"), 0);
+-        return FNexusToolResult::Ok(Data, TEXT("No dirty packages needed saving."));
++        Data->SetBoolField(TEXT("save_successful"), true);
++        return FNexusToolResult::Ok(Data, TEXT("No selected packages needed saving."));
+     }
+ 
+-    const bool bSuccess = UEditorLoadingAndSavingUtils::SavePackages(PackagesToSave, false);
+-
+-    TArray<TSharedPtr<FJsonValue>> SavedArray;
+-    for (UPackage* Pkg : PackagesToSave)
++    const bool bSuccess = UEditorLoadingAndSavingUtils::SavePackages(PackagesToSave, bOnlyDirty);
++    TArray<TSharedPtr<FJsonValue>> SelectedNames;
++    TArray<TSharedPtr<FJsonValue>> RemainingDirty;
++    for (UPackage* Package : PackagesToSave)
+     {
+-        if (Pkg)
+-        {
+-            SavedArray.Add(MakeShared<FJsonValueString>(Pkg->GetName()));
+-        }
++        SelectedNames.Add(MakeShared<FJsonValueString>(Package->GetName()));
++        if (Package->IsDirty()) RemainingDirty.Add(MakeShared<FJsonValueString>(Package->GetName()));
+     }
+ 
++    const bool bFullySaved = bSuccess && RemainingDirty.IsEmpty();
+     TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
+-    Data->SetArrayField(TEXT("saved_packages"), SavedArray);
+-    Data->SetNumberField(TEXT("count"), SavedArray.Num());
+-    Data->SetBoolField(TEXT("save_successful"), bSuccess);
++    Data->SetBoolField(TEXT("save_successful"), bFullySaved);
++    Data->SetArrayField(TEXT("saved_packages"), bFullySaved ? SelectedNames : TArray<TSharedPtr<FJsonValue>>());
++    Data->SetNumberField(TEXT("count"), bFullySaved ? SelectedNames.Num() : 0);
++    if (!bFullySaved)
++    {
++        // A failed save may have written some packages. Never label clean packages as "saved" on failure.
++        Data->SetArrayField(TEXT("attempted_packages"), SelectedNames);
++        Data->SetArrayField(TEXT("remaining_dirty_packages"), RemainingDirty);
++        FNexusToolResult Failed = FNexusToolResult::Fail(
++            TEXT("SavePackages failed or some selected packages remain dirty. Partial writes may have occurred."));
++        Failed.Data = Data;
++        return Failed;
++    }
+ 
+-    const FString Summary = FString::Printf(TEXT("Saved %d package(s) (success: %s)."),
+-        SavedArray.Num(), bSuccess ? TEXT("true") : TEXT("false"));
+-    return FNexusToolResult::Ok(Data, Summary);
++    return FNexusToolResult::Ok(Data, FString::Printf(TEXT("Saved %d selected package(s)."), SelectedNames.Num()));
+ }
+ 
+ FNexusToolResult FNexusToolSaveAssets::Preview(const TSharedPtr<FJsonObject>& Arguments)
+ {
+     check(IsInGameThread());
+-
+-    TArray<UPackage*> PackagesToSave = CollectPackagesToSave(Arguments);
++    TArray<UPackage*> PackagesToSave;
++    bool bOnlyDirty = true;
++    FString Error;
++    if (!ResolveSavePackages(Arguments, PackagesToSave, bOnlyDirty, Error))
++        return FNexusToolResult::Fail(Error);
+ 
+     TArray<TSharedPtr<FJsonValue>> ChangesArray;
+-    for (UPackage* Pkg : PackagesToSave)
++    for (UPackage* Package : PackagesToSave)
+     {
+-        if (!Pkg) continue;
+         TSharedRef<FJsonObject> Change = MakeShared<FJsonObject>();
+-        Change->SetStringField(TEXT("target"), Pkg->GetName());
++        Change->SetStringField(TEXT("target"), Package->GetName());
+         Change->SetStringField(TEXT("field"), TEXT("save"));
+-        Change->SetStringField(TEXT("before"), TEXT("dirty"));
++        Change->SetStringField(TEXT("before"), Package->IsDirty() ? TEXT("dirty") : TEXT("clean"));
+         Change->SetStringField(TEXT("after"), TEXT("saved"));
+         ChangesArray.Add(MakeShared<FJsonValueObject>(Change));
+     }
+ 
+     TSharedRef<FJsonObject> RootData = MakeShared<FJsonObject>();
+     RootData->SetArrayField(TEXT("changes"), ChangesArray);
+-
+-    const FString Summary = FString::Printf(TEXT("Preview: would save %d package(s)."), PackagesToSave.Num());
+-    return FNexusToolResult::Ok(RootData, Summary);
++    return FNexusToolResult::Ok(RootData,
++        FString::Printf(TEXT("Preview: would save %d explicitly selected package(s)."), PackagesToSave.Num()));
+ }
+diff --git a/Plugins/MotionSmithNexus/Source/MotionSmithNexus/Private/Tools/NexusToolSaveAssets.h b/Plugins/MotionSmithNexus/Source/MotionSmithNexus/Private/Tools/NexusToolSaveAssets.h
+--- a/Plugins/MotionSmithNexus/Source/MotionSmithNexus/Private/Tools/NexusToolSaveAssets.h
++++ b/Plugins/MotionSmithNexus/Source/MotionSmithNexus/Private/Tools/NexusToolSaveAssets.h
+@@ -3,7 +3,7 @@
+ #include "Tools/NexusEditorTool.h"
+ 
+ /**
+- * Write tool that saves specified dirty packages or all dirty packages.
++ * Write tool that saves only explicitly selected packages inside AllowedContentPaths.
+  */
+ class FNexusToolSaveAssets : public INexusEditorTool
+ {
+@@ -15,7 +15,7 @@
+ 
+     virtual FString GetDescription() const override
+     {
+-        return TEXT("Saves specified packages or all dirty packages in the project. Requires user approval. Example arguments: {\"packages\":[\"/Game/Cinematics/LS_NexusTest\"]}");
++        return TEXT("Saves only explicit, authorized, loaded packages (no bulk save). Requires user approval. Example arguments: {\"packages\":[\"/Game/Cinematics/LS_NexusTest\"]}");
+     }
+ 
+     virtual ENexusToolClass GetClass() const override
+diff --git a/Plugins/MotionSmithNexus/Source/MotionSmithNexus/Private/Tools/NexusToolSetActorProperty.cpp b/Plugins/MotionSmithNexus/Source/MotionSmithNexus/Private/Tools/NexusToolSetActorProperty.cpp
+--- a/Plugins/MotionSmithNexus/Source/MotionSmithNexus/Private/Tools/NexusToolSetActorProperty.cpp
++++ b/Plugins/MotionSmithNexus/Source/MotionSmithNexus/Private/Tools/NexusToolSetActorProperty.cpp
+@@ -4,6 +4,7 @@
+ #include "EngineUtils.h"
+ #include "GameFramework/Actor.h"
+ #include "Components/ActorComponent.h"
++#include "UObject/UnrealType.h"
+ #include "Dom/JsonObject.h"
+ #include "Dom/JsonValue.h"
+ 
+@@ -73,68 +74,50 @@
+     return false;
+ }
+ 
+-static FString ConvertJsonValueToString(const TSharedPtr<FJsonValue>& InVal)
+-{
+-    if (!InVal.IsValid()) return FString();
+-
+-    switch (InVal->Type)
+-    {
+-        case EJson::Boolean:
+-            return InVal->AsBool() ? TEXT("True") : TEXT("False");
+-        case EJson::Number:
+-            return FString::SanitizeFloat(InVal->AsNumber());
+-        case EJson::String:
+-            return InVal->AsString();
+-        case EJson::Object:
+-        {
+-            // If it's a vector-like {x, y, z}
+-            const auto Obj = InVal->AsObject();
+-            if (Obj.IsValid() && (Obj->HasField(TEXT("x")) || Obj->HasField(TEXT("pitch"))))
+-            {
+-                if (Obj->HasField(TEXT("x")) && Obj->HasField(TEXT("y")) && Obj->HasField(TEXT("z")))
+-                {
+-                    return FString::Printf(TEXT("(X=%f,Y=%f,Z=%f)"),
+-                        Obj->GetNumberField(TEXT("x")), Obj->GetNumberField(TEXT("y")), Obj->GetNumberField(TEXT("z")));
+-                }
+-                if (Obj->HasField(TEXT("pitch")) || Obj->HasField(TEXT("yaw")) || Obj->HasField(TEXT("roll")))
+-                {
+-                    return FString::Printf(TEXT("(Pitch=%f,Yaw=%f,Roll=%f)"),
+-                        Obj->GetNumberField(TEXT("pitch")), Obj->GetNumberField(TEXT("yaw")), Obj->GetNumberField(TEXT("roll")));
+-                }
+-            }
+-            FString Output;
+-            TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Output);
+-            FJsonSerializer::Serialize(Obj.ToSharedRef(), Writer);
+-            return Output;
+-        }
+-        default:
+-            return InVal->AsString();
+-    }
+-}
+-
+-FNexusToolResult FNexusToolSetActorProperty::Execute(const TSharedPtr<FJsonObject>& Arguments)
+-{
+-    check(IsInGameThread());
+-
+-    if (!GEditor) return FNexusToolResult::Fail(TEXT("GEditor instance is not available."));
++// Preview and execution use the same property restrictions, actor lookup and parsing.
++static bool IsEditableInstanceProperty(const FProperty* Property)
++{
++    return Property && Property->ArrayDim == 1 &&
++        Property->HasAnyPropertyFlags(CPF_Edit) &&
++        !Property->HasAnyPropertyFlags(CPF_EditConst | CPF_DisableEditOnInstance |
++                                       CPF_Deprecated | CPF_Transient | CPF_InstancedReference);
++}
++
++static bool ResolveActorAndProperty(const TSharedPtr<FJsonObject>& Arguments,
++                                    AActor*& OutActor, UObject*& OutContainer,
++                                    FProperty*& OutProperty, FString& OutPropertyName,
++                                    FString& OutError)
++{
++    OutActor = nullptr;
++    OutContainer = nullptr;
++    OutProperty = nullptr;
++
++    if (!GEditor || !GEditor->GetEditorWorldContext().World())
++    {
++        OutError = TEXT("No active editor world found.");
++        return false;
++    }
++    if (!Arguments.IsValid())
++    {
++        OutError = TEXT("Missing arguments.");
++        return false;
++    }
++
++    FString ActorStr;
++    INexusEditorTool::TryGetArgument(Arguments, TEXT("actor"), TEXT("actor_path"), ActorStr);
++    Arguments->TryGetStringField(TEXT("property_name"), OutPropertyName);
++    ActorStr = ActorStr.TrimStartAndEnd();
++    OutPropertyName = OutPropertyName.TrimStartAndEnd();
++    if (ActorStr.IsEmpty() || OutPropertyName.IsEmpty())
++    {
++        OutError = TEXT("'actor' and 'property_name' are required.");
++        return false;
++    }
++
+     UWorld* World = GEditor->GetEditorWorldContext().World();
+-    if (!World) return FNexusToolResult::Fail(TEXT("No active editor world found."));
+-
+-    if (!Arguments.IsValid()) return FNexusToolResult::Fail(TEXT("Missing arguments."));
+-
+-    FString ActorStr, PropName;
+-    INexusEditorTool::TryGetArgument(Arguments, TEXT("actor"), TEXT("actor_path"), ActorStr);
+-    Arguments->TryGetStringField(TEXT("property_name"), PropName);
+-    ActorStr = ActorStr.TrimStartAndEnd();
+-    PropName = PropName.TrimStartAndEnd();
+-
+-    if (ActorStr.IsEmpty() || PropName.IsEmpty())
+-    {
+-        return FNexusToolResult::Fail(TEXT("'actor' and 'property_name' are required."));
+-    }
+-
+-    AActor* TargetActor = FindObject<AActor>(nullptr, *ActorStr);
+-    if (!TargetActor)
++    OutActor = FindObject<AActor>(nullptr, *ActorStr);
++    if (OutActor && OutActor->GetWorld() != World) OutActor = nullptr;
++    if (!OutActor)
+     {
+         for (TActorIterator<AActor> It(World); It; ++It)
+         {
+@@ -142,134 +125,177 @@
+                 It->GetActorLabel().Equals(ActorStr, ESearchCase::IgnoreCase) ||
+                 It->GetName().Equals(ActorStr, ESearchCase::IgnoreCase))
+             {
+-                TargetActor = *It;
++                OutActor = *It;
+                 break;
+             }
+         }
+     }
+-
+-    if (!TargetActor)
+-    {
+-        return FNexusToolResult::Fail(FString::Printf(TEXT("Actor '%s' could not be found."), *ActorStr));
+-    }
+-
+-    UObject* ContainerObj = nullptr;
++    if (!OutActor || OutActor->IsTemplate())
++    {
++        OutError = FString::Printf(TEXT("Actor '%s' could not be found in the active world."), *ActorStr);
++        return false;
++    }
++    if (!ResolveTargetProperty(OutActor, OutPropertyName, OutContainer, OutProperty))
++    {
++        OutError = FString::Printf(TEXT("Property '%s' not found on actor '%s' or its root component."),
++            *OutPropertyName, *OutActor->GetActorLabel());
++        return false;
++    }
++    if (!IsEditableInstanceProperty(OutProperty))
++    {
++        OutError = FString::Printf(TEXT("Property '%s' is not editable on an actor instance."), *OutPropertyName);
++        return false;
++    }
++    return true;
++}
++
++static bool ConvertJsonValueToString(const TSharedPtr<FJsonValue>& InVal,
++                                     FString& OutValue, FString& OutError)
++{
++    if (!InVal.IsValid())
++    {
++        OutError = TEXT("Parameter 'value' is required.");
++        return false;
++    }
++    switch (InVal->Type)
++    {
++        case EJson::Boolean:
++            OutValue = InVal->AsBool() ? TEXT("True") : TEXT("False");
++            break;
++        case EJson::Number:
++            OutValue = FString::SanitizeFloat(InVal->AsNumber());
++            break;
++        case EJson::String:
++            OutValue = InVal->AsString();
++            break;
++        case EJson::Object:
++        {
++            const TSharedPtr<FJsonObject> Obj = InVal->AsObject();
++            double A = 0, B = 0, C = 0;
++            if (Obj.IsValid() && Obj->TryGetNumberField(TEXT("x"), A) &&
++                Obj->TryGetNumberField(TEXT("y"), B) && Obj->TryGetNumberField(TEXT("z"), C))
++            {
++                OutValue = FString::Printf(TEXT("(X=%f,Y=%f,Z=%f)"), A, B, C);
++            }
++            else if (Obj.IsValid() && Obj->TryGetNumberField(TEXT("pitch"), A) &&
++                     Obj->TryGetNumberField(TEXT("yaw"), B) && Obj->TryGetNumberField(TEXT("roll"), C))
++            {
++                OutValue = FString::Printf(TEXT("(Pitch=%f,Yaw=%f,Roll=%f)"), A, B, C);
++            }
++            else
++            {
++                OutError = TEXT("Object 'value' must contain numeric x/y/z or pitch/yaw/roll; use an Unreal text string for other structs.");
++                return false;
++            }
++            break;
++        }
++        default:
++            OutError = TEXT("Unsupported 'value' type. Use a string, number, boolean, or vector/rotator object.");
++            return false;
++    }
++    if (OutValue.Len() > 8192)
++    {
++        OutError = TEXT("Property value is too long.");
++        return false;
++    }
++    return true;
++}
++
++// Parse into isolated property storage so bad input can never partially change the actor.
++// Caller must release OutValue with Property->DestroyAndFreeValue().
++static bool PreparePropertyValue(FProperty* Property, UObject* Container,
++                                 const TSharedPtr<FJsonObject>& Arguments,
++                                 void*& OutValue, FString& OutCanonical, FString& OutError)
++{
++    OutValue = nullptr;
++    const TSharedPtr<FJsonValue> ValueJson = Arguments->TryGetField(TEXT("value"));
++    FString RequestedValue;
++    if (!ConvertJsonValueToString(ValueJson, RequestedValue, OutError)) return false;
++
++    OutValue = Property->AllocateAndInitializeValue();
++    Property->CopyCompleteValue(OutValue, Property->ContainerPtrToValuePtr<void>(Container));
++    const TCHAR* ImportEnd = Property->ImportText_Direct(*RequestedValue, OutValue, Container, PPF_None);
++    if (!ImportEnd || !FString(ImportEnd).TrimStartAndEnd().IsEmpty())
++    {
++        Property->DestroyAndFreeValue(OutValue);
++        OutValue = nullptr;
++        OutError = FString::Printf(TEXT("Value '%s' is invalid for property '%s'."),
++            *RequestedValue.Left(128), *Property->GetName());
++        return false;
++    }
++    Property->ExportTextItem_Direct(OutCanonical, OutValue, nullptr, Container, PPF_None);
++    return true;
++}
++
++FNexusToolResult FNexusToolSetActorProperty::Execute(const TSharedPtr<FJsonObject>& Arguments)
++{
++    check(IsInGameThread());
++
++    AActor* TargetActor = nullptr;
++    UObject* Container = nullptr;
+     FProperty* Property = nullptr;
+-    if (!ResolveTargetProperty(TargetActor, PropName, ContainerObj, Property) || !Property || !ContainerObj)
+-    {
+-        return FNexusToolResult::Fail(FString::Printf(TEXT("Property '%s' not found on actor '%s' or its root component."),
+-            *PropName, *TargetActor->GetActorLabel()));
+-    }
+-
+-    const TSharedPtr<FJsonValue> ValField = Arguments->TryGetField(TEXT("value"));
+-    if (!ValField.IsValid())
+-    {
+-        return FNexusToolResult::Fail(TEXT("Parameter 'value' is required."));
+-    }
+-
+-    const FString NewValueStr = ConvertJsonValueToString(ValField);
+-
+-    // Export current value for before/after comparison
+-    FString OldValueStr;
+-    Property->ExportTextItem_Direct(OldValueStr, Property->ContainerPtrToValuePtr<void>(ContainerObj), nullptr, ContainerObj, PPF_None);
+-
+-    // Mutate with PreEditChange / PostEditChangeProperty
+-    ContainerObj->PreEditChange(Property);
+-    ContainerObj->Modify();
+-    TargetActor->Modify();
+-
+-    void* ValuePtr = Property->ContainerPtrToValuePtr<void>(ContainerObj);
+-    const TCHAR* ImportResult = Property->ImportText_Direct(*NewValueStr, ValuePtr, ContainerObj, PPF_None);
+-
++    FString PropName, Error;
++    if (!ResolveActorAndProperty(Arguments, TargetActor, Container, Property, PropName, Error))
++        return FNexusToolResult::Fail(Error);
++
++    void* ParsedValue = nullptr;
++    FString CanonicalValue;
++    if (!PreparePropertyValue(Property, Container, Arguments, ParsedValue, CanonicalValue, Error))
++        return FNexusToolResult::Fail(Error);
++
++    FString OldValue;
++    void* LiveValue = Property->ContainerPtrToValuePtr<void>(Container);
++    Property->ExportTextItem_Direct(OldValue, LiveValue, nullptr, Container, PPF_None);
++
++    // No transaction state or editor notifications are touched until parsing succeeds.
++    Container->Modify();
++    if (Container != TargetActor) TargetActor->Modify();
++    Container->PreEditChange(Property);
++    Property->CopyCompleteValue(LiveValue, ParsedValue);
++    Property->DestroyAndFreeValue(ParsedValue);
+     FPropertyChangedEvent ChangeEvent(Property, EPropertyChangeType::ValueSet);
+-    ContainerObj->PostEditChangeProperty(ChangeEvent);
+-
+-    FString AppliedValueStr;
+-    Property->ExportTextItem_Direct(AppliedValueStr, Property->ContainerPtrToValuePtr<void>(ContainerObj), nullptr, ContainerObj, PPF_None);
+-
++    Container->PostEditChangeProperty(ChangeEvent);
++
++    FString AppliedValue;
++    Property->ExportTextItem_Direct(AppliedValue, Property->ContainerPtrToValuePtr<void>(Container), nullptr, Container, PPF_None);
+     TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
+     Data->SetStringField(TEXT("actor_label"), TargetActor->GetActorLabel());
+     Data->SetStringField(TEXT("property_name"), PropName);
+-    Data->SetStringField(TEXT("before"), OldValueStr);
+-    Data->SetStringField(TEXT("after"), AppliedValueStr);
+-
+-    const FString Summary = FString::Printf(TEXT("Set property '%s' on '%s' to '%s' (was '%s')."),
+-        *PropName, *TargetActor->GetActorLabel(), *AppliedValueStr, *OldValueStr);
+-    return FNexusToolResult::Ok(Data, Summary);
++    Data->SetStringField(TEXT("before"), OldValue);
++    Data->SetStringField(TEXT("after"), AppliedValue);
++    return FNexusToolResult::Ok(Data, FString::Printf(TEXT("Set property '%s' on '%s' to '%s' (was '%s')."),
++        *PropName, *TargetActor->GetActorLabel(), *AppliedValue, *OldValue));
+ }
+ 
+ FNexusToolResult FNexusToolSetActorProperty::Preview(const TSharedPtr<FJsonObject>& Arguments)
+ {
+     check(IsInGameThread());
+ 
+-    if (!GEditor) return FNexusToolResult::Fail(TEXT("GEditor instance is not available."));
+-    UWorld* World = GEditor->GetEditorWorldContext().World();
+-    if (!World) return FNexusToolResult::Fail(TEXT("No active editor world found."));
+-
+-    if (!Arguments.IsValid()) return FNexusToolResult::Fail(TEXT("Missing arguments."));
+-
+-    FString ActorStr, PropName;
+-    INexusEditorTool::TryGetArgument(Arguments, TEXT("actor"), TEXT("actor_path"), ActorStr);
+-    Arguments->TryGetStringField(TEXT("property_name"), PropName);
+-    ActorStr = ActorStr.TrimStartAndEnd();
+-    PropName = PropName.TrimStartAndEnd();
+-
+-    if (ActorStr.IsEmpty() || PropName.IsEmpty())
+-    {
+-        return FNexusToolResult::Fail(TEXT("'actor' and 'property_name' are required."));
+-    }
+-
+-    AActor* TargetActor = FindObject<AActor>(nullptr, *ActorStr);
+-    if (!TargetActor)
+-    {
+-        for (TActorIterator<AActor> It(World); It; ++It)
+-        {
+-            if (It->GetPathName() == ActorStr ||
+-                It->GetActorLabel().Equals(ActorStr, ESearchCase::IgnoreCase) ||
+-                It->GetName().Equals(ActorStr, ESearchCase::IgnoreCase))
+-            {
+-                TargetActor = *It;
+-                break;
+-            }
+-        }
+-    }
+-
+-    if (!TargetActor)
+-    {
+-        return FNexusToolResult::Fail(FString::Printf(TEXT("Actor '%s' could not be found."), *ActorStr));
+-    }
+-
+-    UObject* ContainerObj = nullptr;
++    AActor* TargetActor = nullptr;
++    UObject* Container = nullptr;
+     FProperty* Property = nullptr;
+-    if (!ResolveTargetProperty(TargetActor, PropName, ContainerObj, Property) || !Property || !ContainerObj)
+-    {
+-        return FNexusToolResult::Fail(FString::Printf(TEXT("Property '%s' not found on actor '%s' or its root component."),
+-            *PropName, *TargetActor->GetActorLabel()));
+-    }
+-
+-    const TSharedPtr<FJsonValue> ValField = Arguments->TryGetField(TEXT("value"));
+-    if (!ValField.IsValid())
+-    {
+-        return FNexusToolResult::Fail(TEXT("Parameter 'value' is required."));
+-    }
+-
+-    const FString NewValueStr = ConvertJsonValueToString(ValField);
+-
+-    FString OldValueStr;
+-    Property->ExportTextItem_Direct(OldValueStr, Property->ContainerPtrToValuePtr<void>(ContainerObj), nullptr, ContainerObj, PPF_None);
+-
+-    TArray<TSharedPtr<FJsonValue>> ChangesArray;
++    FString PropName, Error;
++    if (!ResolveActorAndProperty(Arguments, TargetActor, Container, Property, PropName, Error))
++        return FNexusToolResult::Fail(Error);
++
++    void* ParsedValue = nullptr;
++    FString CanonicalValue;
++    if (!PreparePropertyValue(Property, Container, Arguments, ParsedValue, CanonicalValue, Error))
++        return FNexusToolResult::Fail(Error);
++    Property->DestroyAndFreeValue(ParsedValue);
++
++    FString OldValue;
++    Property->ExportTextItem_Direct(OldValue, Property->ContainerPtrToValuePtr<void>(Container), nullptr, Container, PPF_None);
++
+     TSharedRef<FJsonObject> Change = MakeShared<FJsonObject>();
+     Change->SetStringField(TEXT("target"), TargetActor->GetActorLabel());
+     Change->SetStringField(TEXT("field"), PropName);
+-    Change->SetStringField(TEXT("before"), OldValueStr);
+-    Change->SetStringField(TEXT("after"), NewValueStr);
+-    ChangesArray.Add(MakeShared<FJsonValueObject>(Change));
++    Change->SetStringField(TEXT("before"), OldValue);
++    Change->SetStringField(TEXT("after"), CanonicalValue);
+ 
+     TSharedRef<FJsonObject> RootData = MakeShared<FJsonObject>();
+-    RootData->SetArrayField(TEXT("changes"), ChangesArray);
+-
+-    const FString Summary = FString::Printf(TEXT("Preview: would set property '%s' on '%s' to '%s'."),
+-        *PropName, *TargetActor->GetActorLabel(), *NewValueStr);
+-    return FNexusToolResult::Ok(RootData, Summary);
+-}
++    RootData->SetArrayField(TEXT("changes"), {MakeShared<FJsonValueObject>(Change)});
++    return FNexusToolResult::Ok(RootData, FString::Printf(
++        TEXT("Preview: would set property '%s' on '%s' to '%s'."),
++        *PropName, *TargetActor->GetActorLabel(), *CanonicalValue));
++}

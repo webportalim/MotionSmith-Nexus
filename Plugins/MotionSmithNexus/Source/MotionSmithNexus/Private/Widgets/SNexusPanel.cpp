@@ -1,0 +1,1573 @@
+#include "Widgets/SNexusPanel.h"
+#include "Bridge/NexusBridgeProcess.h"
+#include "Widgets/Layout/SGridPanel.h"
+#include "Editor/NexusEditorContext.h"
+#include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SCheckBox.h"
+#include "Widgets/Input/SEditableTextBox.h"
+#include "Widgets/Input/SMultiLineEditableTextBox.h"
+#include "Widgets/Layout/SBorder.h"
+#include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SScrollBox.h"
+#include "Widgets/Layout/SExpandableArea.h"
+#include "Widgets/Layout/SWrapBox.h"
+#include "Widgets/SOverlay.h"
+#include "Brushes/SlateRoundedBoxBrush.h"
+#include "Styling/AppStyle.h"
+#include "Styling/CoreStyle.h"
+#include "Widgets/SBoxPanel.h"
+#include "Widgets/Text/STextBlock.h"
+#include "HAL/PlatformApplicationMisc.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Misc/DateTime.h"
+#include "Misc/MessageDialog.h"
+#include "GenericPlatform/GenericPlatformHttp.h"
+#include "HAL/FileManager.h"
+#include "Interfaces/IPluginManager.h"
+#include "Serialization/JsonSerializer.h"
+#include "Policies/PrettyJsonPrintPolicy.h"
+
+namespace NexusVisual
+{
+    static FLinearColor Color(const TCHAR* Hex) { return FLinearColor(FColor::FromHex(Hex)); }
+    static const FLinearColor Gold = Color(TEXT("F3C653"));
+    static const FLinearColor Text = Color(TEXT("E7EAF0"));
+    static const FLinearColor Muted = Color(TEXT("939BAA"));
+    static const FLinearColor Green = Color(TEXT("68CFA3"));
+    static FSlateFontInfo Font(int32 Size, bool Bold = false)
+    { return FCoreStyle::GetDefaultFontStyle(Bold ? "Bold" : "Regular", Size); }
+
+    static FString FenceMarker(const FString& Line)
+    {
+        const FString Trimmed = Line.TrimStart();
+        if (Trimmed.IsEmpty() || (Trimmed[0] != '`' && Trimmed[0] != '~')) return FString();
+        int32 Count = 0;
+        while (Count < Trimmed.Len() && Trimmed[Count] == Trimmed[0]) ++Count;
+        return Count >= 3 ? Trimmed.Left(Count) : FString();
+    }
+    static bool ClosesFence(const FString& Line, const FString& Fence)
+    {
+        const FString Trimmed = Line.TrimStart();
+        const FString Marker = FenceMarker(Line);
+        return !Fence.IsEmpty() && Marker.StartsWith(Fence) && Trimmed.Mid(Marker.Len()).TrimStartAndEnd().IsEmpty();
+    }
+
+    static FString GetProviderUnavailableReason(const TSharedPtr<FNexusProvider>& P)
+    {
+        if (!P || P->bAvailable) return FString();
+        if (P->Transport == TEXT("relay") || P->AccountKind == TEXT("relay"))
+        {
+            return TEXT("eklenti eşleşmedi");
+        }
+        if (!P->bInstalled)
+        {
+            return TEXT("CLI bulunamadı");
+        }
+        if (P->AccountKind == TEXT("api"))
+        {
+            return TEXT("hesap girişi gerekli");
+        }
+        if (P->AccountKind == TEXT("signed_out") || P->Status.Contains(TEXT("Login"), ESearchCase::IgnoreCase) || P->Status.Contains(TEXT("Account"), ESearchCase::IgnoreCase))
+        {
+            if (!P->LoginHint.IsEmpty())
+            {
+                return FString::Printf(TEXT("login gerekli (%s)"), *P->LoginHint);
+            }
+            return TEXT("login gerekli");
+        }
+        if (P->Status.Contains(TEXT("timed out"), ESearchCase::IgnoreCase) || P->LastError.Contains(TEXT("timed out"), ESearchCase::IgnoreCase))
+        {
+            return TEXT("zaman aşımı");
+        }
+        if (!P->LastError.IsEmpty())
+        {
+            return P->LastError;
+        }
+        if (!P->Status.IsEmpty())
+        {
+            return P->Status;
+        }
+        return TEXT("kullanılamıyor");
+    }
+}
+
+void SNexusPanel::BuildVisualStyle()
+{
+    using namespace NexusVisual;
+    BackgroundBrush = FSlateRoundedBoxBrush(Color(TEXT("101216")), 0.0f);
+    SurfaceBrush = FSlateRoundedBoxBrush(Color(TEXT("171B22")), 10.0f, Color(TEXT("282E39")), 1.0f);
+    CardBrush = FSlateRoundedBoxBrush(Color(TEXT("1A1F28")), 10.0f, Color(TEXT("2C3442")), 1.0f);
+    UserCardBrush = FSlateRoundedBoxBrush(Color(TEXT("20242B")), 10.0f, Color(TEXT("494132")), 1.0f);
+    SelectedBrush = FSlateRoundedBoxBrush(Color(TEXT("2A261C")), 8.0f, Color(TEXT("65532E")), 1.0f);
+    QuietButtonStyle = FButtonStyle()
+        .SetNormal(FSlateRoundedBoxBrush(Color(TEXT("242A34")), 7.0f))
+        .SetHovered(FSlateRoundedBoxBrush(Color(TEXT("343D4C")), 7.0f))
+        .SetPressed(FSlateRoundedBoxBrush(Color(TEXT("1C222C")), 7.0f))
+        .SetDisabled(FSlateRoundedBoxBrush(Color(TEXT("191D24")), 7.0f))
+        .SetNormalPadding(FMargin(10, 6)).SetPressedPadding(FMargin(10, 6));
+    PrimaryButtonStyle = QuietButtonStyle;
+    PrimaryButtonStyle.SetNormal(FSlateRoundedBoxBrush(Gold, 7.0f))
+        .SetHovered(FSlateRoundedBoxBrush(Color(TEXT("FFDA79")), 7.0f))
+        .SetPressed(FSlateRoundedBoxBrush(Color(TEXT("CFA73F")), 7.0f));
+    ComposerStyle = FAppStyle::Get().GetWidgetStyle<FEditableTextBoxStyle>("NormalEditableTextBox");
+    ComposerStyle.SetBackgroundImageNormal(FSlateRoundedBoxBrush(Color(TEXT("13171E")), 7.0f))
+        .SetBackgroundImageHovered(FSlateRoundedBoxBrush(Color(TEXT("161C25")), 7.0f, Color(TEXT("414A59")), 1.0f))
+        .SetBackgroundImageFocused(FSlateRoundedBoxBrush(Color(TEXT("161C25")), 7.0f, Gold, 1.0f))
+        .SetBackgroundImageReadOnly(FSlateRoundedBoxBrush(FLinearColor::Transparent, 0.0f))
+        .SetForegroundColor(Text).SetFont(Font(11)).SetPadding(FMargin(12, 10));
+    MessageStyle = ComposerStyle;
+    MessageStyle.SetBackgroundImageNormal(FSlateRoundedBoxBrush(FLinearColor::Transparent, 0.0f))
+        .SetBackgroundImageFocused(FSlateRoundedBoxBrush(FLinearColor::Transparent, 0.0f)).SetPadding(FMargin(0));
+    CodeStyle = MessageStyle;
+    CodeStyle.SetFont(FCoreStyle::GetDefaultFontStyle("Mono", 10));
+}
+
+void SNexusPanel::Construct(const FArguments&)
+{
+    BuildVisualStyle();
+    Bridge = MakeShared<FNexusBridgeClient>();
+    Workspace = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
+    Conversation = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphens);
+    ConversationTitle = TEXT("New conversation");
+    Log.Empty();
+    Turns.Empty();
+    FString Saved;
+    TSharedPtr<FJsonObject> Previous;
+    if (FFileHelper::LoadFileToString(Saved, *FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("MotionSmithNexus/panel.json"))) &&
+        FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Saved), Previous) && Previous.IsValid())
+    {
+        FString SavedWorkspace;
+        if (Previous->TryGetStringField(TEXT("workspace"), SavedWorkspace) && !SavedWorkspace.IsEmpty())
+        {
+            SavedWorkspace = FPaths::ConvertRelativePathToFull(SavedWorkspace);
+            if (FPaths::DirectoryExists(SavedWorkspace))
+            {
+                Workspace = SavedWorkspace;
+            }
+        }
+        const TSharedPtr<FJsonObject>* Options;
+        if (Previous->TryGetObjectField(TEXT("provider_options"), Options))
+            for (const auto& Pair : (*Options)->Values)
+            {
+                const auto Entry = Pair.Value->AsObject();
+                FString Model, Effort;
+                if (Entry && Entry->TryGetStringField(TEXT("model"), Model)) ModelChoices.Add(FString(Pair.Key.ToView()), Model);
+                if (Entry && Entry->TryGetStringField(TEXT("effort"), Effort)) EffortChoices.Add(FString(Pair.Key.ToView()), Effort);
+            }
+    }
+    using namespace NexusVisual;
+    auto DetailButton = [this](const TCHAR* Label, const TCHAR* Page) -> TSharedRef<SWidget>
+    {
+        const FString Target(Page);
+        return SNew(SButton).ButtonStyle(&QuietButtonStyle)
+            .OnClicked_Lambda([this, Target]()
+            {
+                DetailsPage = DetailsPage == Target ? FString() : Target;
+                if (DetailsPage == TEXT("Activity")) RefreshDiagnostics();
+                if (DetailsPage == TEXT("Context")) RefreshContextPreview();
+                return FReply::Handled();
+            })
+            [ SNew(STextBlock).Text(FText::FromString(Label)).Font(Font(9))
+                .ColorAndOpacity_Lambda([this, Target]() { return DetailsPage == Target ? Gold : Muted; }) ];
+    };
+    ChildSlot
+    [
+        SNew(SBorder).BorderImage(&BackgroundBrush).Padding(12).Clipping(EWidgetClipping::ClipToBounds)
+        [
+            SNew(SVerticalBox)
+            + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 10)
+            [
+                SNew(SHorizontalBox)
+                + SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
+                [ SNew(STextBlock).Text(FText::FromString(TEXT("MOTIONSMITH  NEXUS")))
+                    .Font(Font(14, true)).ColorAndOpacity(Gold).AutoWrapText(true) ]
+                + SHorizontalBox::Slot().AutoWidth().Padding(8, 0, 0, 0)
+                [ SNew(SButton).ButtonStyle(&QuietButtonStyle).OnClicked(this, &SNexusPanel::ToggleBridge)
+                    .IsEnabled_Lambda([this]() { const auto P = FNexusBridgeProcess::Get(); return P && !P->IsSwitching() && Turns.IsEmpty() && !bSubmitting && PendingApprovals.IsEmpty() && !bApprovalsBusy; })
+                    .ToolTipText(FText::FromString(TEXT("Turn the local bridge on or off. Available when no task or approval is active.")))
+                    [ SNew(STextBlock).Font(Font(9, true))
+                        .Text_Lambda([this]()
+                        {
+                            const auto Process = FNexusBridgeProcess::Get();
+                            return FText::FromString(Process && !Process->IsEnabled() ? TEXT("BRIDGE OFF  /  ON")
+                                : bBridgeOnline ? TEXT("BRIDGE ONLINE  /  OFF") : TEXT("BRIDGE  /  RETRY"));
+                        })
+                        .ColorAndOpacity_Lambda([this]() { return bBridgeOnline ? Green : Muted; }) ] ]
+            ]
+            + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8)
+            [
+                SNew(SWrapBox).UseAllottedSize(true)
+                + SWrapBox::Slot().Padding(0, 0, 6, 6)
+                [ SNew(SBox).WidthOverride(170)
+                    [ SAssignNew(ProviderBox, SComboBox<TSharedPtr<FNexusProvider>>)
+                        .OptionsSource(&Providers).ButtonStyle(&QuietButtonStyle).MaxListHeight(320)
+                        .IsEnabled_Lambda([this]() { return Turns.IsEmpty() && !bSubmitting && !bHistoryBusy; })
+                        .OnGenerateWidget_Lambda([](TSharedPtr<FNexusProvider> P) -> TSharedRef<SWidget>
+                        {
+                            if (!P) return SNullWidget::NullWidget;
+                            return SNew(SBox).WidthOverride(280)
+                                [ SNew(SVerticalBox)
+                                    + SVerticalBox::Slot().AutoHeight().Padding(8, 6)
+                                    [ SNew(STextBlock).Text(FText::FromString(P->Label)).Font(Font(10, true))
+                                        .ColorAndOpacity(P->bAvailable ? Text : Muted) ]
+                                    + SVerticalBox::Slot().AutoHeight().Padding(8, 0, 8, 6)
+                                    [ SNew(STextBlock).Text(FText::FromString(P->bAvailable ? P->Status : GetProviderUnavailableReason(P)))
+                                        .Font(Font(8)).ColorAndOpacity(Muted).AutoWrapText(true) ] ];
+                        })
+                        .OnSelectionChanged_Lambda([this](TSharedPtr<FNexusProvider> P, ESelectInfo::Type)
+                        {
+                            if (!P) return;
+                            if (!P->bAvailable) { if (Selected) ProviderBox->SetSelectedItem(Selected); else ProviderBox->ClearSelection(); return; }
+                            Selected = P; bAllowWrites = false; RebuildModels(); RebuildAgents();
+                        })
+                        [ SNew(STextBlock).Font(Font(10, true)).ColorAndOpacity(Text)
+                            .Text_Lambda([this]() { return FText::FromString(Selected ? Selected->Label : TEXT("Select agent")); }) ] ] ]
+                + SWrapBox::Slot().Padding(0, 0, 6, 6)
+                [ SNew(SButton).ButtonStyle(&QuietButtonStyle).OnClicked(this, &SNexusPanel::NewConversation)
+                    .IsEnabled_Lambda([this]() { return Turns.IsEmpty() && !bSubmitting && !bHistoryBusy; })
+                    [ SNew(STextBlock).Text(FText::FromString(TEXT("+ New chat"))).Font(Font(9)).ColorAndOpacity(Text) ] ]
+                + SWrapBox::Slot().Padding(0, 0, 6, 6)
+                [ SNew(SButton).ButtonStyle(&QuietButtonStyle).OnClicked(this, &SNexusPanel::CopyConversation)
+                    .IsEnabled_Lambda([this]() { return !Log.IsEmpty(); })
+                    .ToolTipText(FText::FromString(TEXT("Copy the entire conversation, including tool calls and results.")))
+                    [ SNew(STextBlock).Text(FText::FromString(TEXT("Copy chat"))).Font(Font(9)).ColorAndOpacity(Text) ] ]
+                + SWrapBox::Slot().Padding(0, 0, 6, 6)[ DetailButton(TEXT("History"), TEXT("History")) ]
+                + SWrapBox::Slot().Padding(0, 0, 6, 6)[ DetailButton(TEXT("Connections"), TEXT("Connections")) ]
+                + SWrapBox::Slot().Padding(0, 0, 6, 6)[ DetailButton(TEXT("Activity"), TEXT("Activity")) ]
+            ]
+            + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 10)
+            [ SAssignNew(ModelControls, SVerticalBox).IsEnabled_Lambda([this]() { return Turns.IsEmpty() && !bSubmitting && !bHistoryBusy; }) ]
+            + SVerticalBox::Slot().FillHeight(1)
+            [
+                SNew(SHorizontalBox)
+                + SHorizontalBox::Slot().FillWidth(1)
+                [
+                    SNew(SVerticalBox).Visibility_Lambda([this]()
+                    { return !DetailsPage.IsEmpty() && GetCachedGeometry().GetLocalSize().X < 640 ? EVisibility::Collapsed : EVisibility::Visible; })
+                    + SVerticalBox::Slot().FillHeight(1).Padding(0, 0, 0, 10)
+                    [
+                        SNew(SBorder).BorderImage(&SurfaceBrush).Padding(12).Clipping(EWidgetClipping::ClipToBounds)
+                        [
+                            SNew(SOverlay).Clipping(EWidgetClipping::ClipToBounds)
+                            + SOverlay::Slot()
+                            [ SAssignNew(ChatScroll, SScrollBox).Clipping(EWidgetClipping::ClipToBounds)
+                                + SScrollBox::Slot()[ SAssignNew(MessageList, SVerticalBox) ] ]
+                            + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center)
+                            [ SNew(SVerticalBox)
+                                .Visibility_Lambda([this]() { return DisplayedMessages == 0 ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })
+                                + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
+                                [ SNew(STextBlock).Text(FText::FromString(TEXT("What are we creating?"))).Font(Font(17, true))
+                                    .ColorAndOpacity(Text).WrapTextAt(260).Justification(ETextJustify::Center) ]
+                                + SVerticalBox::Slot().AutoHeight().Padding(0, 8).HAlign(HAlign_Center)
+                                [ SNew(STextBlock).Text(FText::FromString(TEXT("Ask about the scene, build an animation,\nor describe the next change.")))
+                                    .Font(Font(10)).ColorAndOpacity(Muted).WrapTextAt(260).Justification(ETextJustify::Center) ] ]
+                        ]
+                    ]
+                    + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
+                    [ SNew(SBox).MaxDesiredHeight(230)
+                        [ SNew(SScrollBox).Clipping(EWidgetClipping::ClipToBounds)
+                            + SScrollBox::Slot()[ SAssignNew(ApprovalContainer, SVerticalBox) ] ] ]
+                    + SVerticalBox::Slot().AutoHeight()
+                    [
+                        SNew(SBorder).BorderImage(&CardBrush).Padding(10)
+                        [
+                            SNew(SVerticalBox)
+                            + SVerticalBox::Slot().AutoHeight()
+                            [ SNew(SBox).MinDesiredHeight(60).MaxDesiredHeight(110)
+                                [ SAssignNew(PromptBox, SMultiLineEditableTextBox).Style(&ComposerStyle).AutoWrapText(true)
+                                    .HintText(FText::FromString(TEXT("Describe your task..."))) ] ]
+                            + SVerticalBox::Slot().AutoHeight().Padding(0, 8, 0, 0)
+                            [ SNew(SWrapBox).UseAllottedSize(true)
+                                + SWrapBox::Slot().Padding(0, 0, 12, 6)
+                                [ SNew(SCheckBox).IsChecked_Lambda([this]() { return bIncludeContext ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+                                    .OnCheckStateChanged_Lambda([this](ECheckBoxState S) { bIncludeContext = S == ECheckBoxState::Checked; InvalidateContextPreview(); })
+                                    [ SNew(STextBlock).Text(FText::FromString(TEXT("Scene context"))).Font(Font(9)).ColorAndOpacity(Muted) ] ]
+                                + SWrapBox::Slot().Padding(0, 0, 12, 6)
+                                [ SNew(SCheckBox).IsChecked_Lambda([this]() { return bIncludeErrors ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+                                    .OnCheckStateChanged_Lambda([this](ECheckBoxState S) { bIncludeErrors = S == ECheckBoxState::Checked; InvalidateContextPreview(); })
+                                    .ToolTipText(FText::FromString(TEXT("Include recent Editor warnings and errors.")))
+                                    [ SNew(STextBlock).Text(FText::FromString(TEXT("Editor errors"))).Font(Font(9)).ColorAndOpacity(Muted) ] ]
+                                + SWrapBox::Slot().Padding(0, 0, 12, 6)
+                                [ SNew(SCheckBox).IsEnabled_Lambda([this]() { return bBridgeOnline && Selected && Selected->bAvailable && Selected->bCanWrite && Turns.IsEmpty() && !bSubmitting; })
+                                    .IsChecked_Lambda([this]() { return bAllowWrites ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+                                    .OnCheckStateChanged_Lambda([this](ECheckBoxState S) { bAllowWrites = S == ECheckBoxState::Checked; })
+                                    .ToolTipText_Lambda([this]() { return FText::FromString(Selected && Selected->Transport == TEXT("claude")
+                                        ? TEXT("Editor changes require approval. File editing is disabled.")
+                                        : TEXT("Codex can edit workspace files. Editor changes require approval.")); })
+                                    [ SNew(STextBlock).Text(FText::FromString(TEXT("Allow edits"))).Font(Font(9))
+                                        .ColorAndOpacity_Lambda([this]() { return bAllowWrites ? Gold : Muted; }) ] ]
+                                + SWrapBox::Slot().Padding(0, 0, 0, 6)[ DetailButton(TEXT("Preview context"), TEXT("Context")) ] ]
+                            + SVerticalBox::Slot().AutoHeight().Padding(0, 4, 0, 0)
+                            [ SNew(SHorizontalBox)
+                                + SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
+                                [ SNew(STextBlock).Font(Font(8)).ColorAndOpacity(Muted).AutoWrapText(true)
+                                    .Text_Lambda([this]() { return FText::FromString(Status); }) ]
+                                + SHorizontalBox::Slot().AutoWidth().Padding(8, 0, 0, 0)
+                                [ SNew(SButton).ButtonStyle(&QuietButtonStyle)
+                                    .IsEnabled_Lambda([this]() { return bBridgeOnline && Turns.IsEmpty() && !bSubmitting && !bRefreshing && !bHistoryBusy; })
+                                    .OnClicked_Lambda([this]() { return Send(true); })
+                                    [ SNew(STextBlock).Text(FText::FromString(TEXT("Team review"))).Font(Font(9)).ColorAndOpacity(Text) ] ]
+                                + SHorizontalBox::Slot().AutoWidth().Padding(8, 0, 0, 0)
+                                [ SNew(SButton).ButtonStyle(&PrimaryButtonStyle)
+                                    .IsEnabled_Lambda([this]() { return !Turns.IsEmpty() || (bBridgeOnline && Selected && Selected->bAvailable && !bSubmitting && !bRefreshing && !bHistoryBusy); })
+                                    .OnClicked_Lambda([this]() { return Turns.IsEmpty() ? Send(false) : Cancel(); })
+                                    [ SNew(STextBlock).Font(Font(10, true)).ColorAndOpacity(Color(TEXT("17140C")))
+                                        .Text_Lambda([this]() { return FText::FromString(Turns.IsEmpty() ? TEXT("Send") : TEXT("Stop")); }) ] ] ]
+                        ]
+                    ]
+                ]
+                + SHorizontalBox::Slot().AutoWidth().Padding(10, 0, 0, 0)
+                [
+                    SNew(SBox).WidthOverride_Lambda([this]()
+                    { const float Width = GetCachedGeometry().GetLocalSize().X; return Width < 640 ? FMath::Max(180.0f, Width - 46.0f) : FMath::Clamp(Width * 0.32f, 220.0f, 310.0f); })
+                        .Visibility_Lambda([this]() { return DetailsPage.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible; })
+                    [
+                        SNew(SBorder).BorderImage(&SurfaceBrush).Padding(12).Clipping(EWidgetClipping::ClipToBounds)
+                        [ SNew(SVerticalBox)
+                            + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 12)
+                            [ SNew(SHorizontalBox)
+                                + SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
+                                [ SNew(STextBlock).Font(Font(11, true)).ColorAndOpacity(Text).Text_Lambda([this]() { return FText::FromString(DetailsPage); }) ]
+                                + SHorizontalBox::Slot().AutoWidth()
+                                [ SNew(SButton).ButtonStyle(&QuietButtonStyle).OnClicked_Lambda([this]() { DetailsPage.Empty(); return FReply::Handled(); })
+                                    [ SNew(STextBlock).Text(FText::FromString(TEXT("Close"))).Font(Font(8)).ColorAndOpacity(Muted) ] ] ]
+                            + SVerticalBox::Slot().FillHeight(1)
+                            [
+                                SNew(SScrollBox).Clipping(EWidgetClipping::ClipToBounds)
+                                + SScrollBox::Slot()
+                                [ SNew(SVerticalBox)
+                                    + SVerticalBox::Slot().AutoHeight()
+                                    [ SNew(SVerticalBox).Visibility_Lambda([this]() { return DetailsPage == TEXT("History") ? EVisibility::Visible : EVisibility::Collapsed; })
+                                        + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 10)
+                                        [ SAssignNew(HistoryBox, SComboBox<TSharedPtr<FNexusConversation>>).OptionsSource(&History).ButtonStyle(&QuietButtonStyle).MaxListHeight(300)
+                                            .IsEnabled_Lambda([this]() { return bBridgeOnline && Turns.IsEmpty() && !bSubmitting && !bHistoryBusy; })
+                                            .OnGenerateWidget_Lambda([](TSharedPtr<FNexusConversation> C) -> TSharedRef<SWidget>
+                                            { return SNew(SBox).WidthOverride(270)[ SNew(STextBlock).Text(FText::FromString(C->Title)).Font(Font(10)).AutoWrapText(true) ]; })
+                                            .OnSelectionChanged_Lambda([this](TSharedPtr<FNexusConversation> C, ESelectInfo::Type) { OpenConversation(C); })
+                                            [ SNew(STextBlock).Font(Font(10)).ColorAndOpacity(Text).AutoWrapText(true).Text_Lambda([this]() { return FText::FromString(ConversationTitle); }) ] ]
+                                        + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 10)
+                                        [ SAssignNew(TitleBox, SEditableTextBox).Style(&ComposerStyle).Text(FText::FromString(ConversationTitle)) ]
+                                        + SVerticalBox::Slot().AutoHeight()
+                                        [ SNew(SHorizontalBox)
+                                            + SHorizontalBox::Slot().FillWidth(1).Padding(0, 0, 6, 0)
+                                            [ SNew(SButton).ButtonStyle(&QuietButtonStyle).Text(FText::FromString(TEXT("Rename"))).OnClicked(this, &SNexusPanel::RenameConversation)
+                                                .IsEnabled_Lambda([this]() { return bBridgeOnline && Turns.IsEmpty() && !bSubmitting && !bHistoryBusy; }) ]
+                                            + SHorizontalBox::Slot().FillWidth(1)
+                                            [ SNew(SButton).ButtonStyle(&QuietButtonStyle).Text(FText::FromString(TEXT("Delete"))).OnClicked(this, &SNexusPanel::DeleteConversation)
+                                                .IsEnabled_Lambda([this]() { return bBridgeOnline && Turns.IsEmpty() && !bSubmitting && !bHistoryBusy; }) ] ] ]
+                                    + SVerticalBox::Slot().AutoHeight()
+                                    [ SNew(SVerticalBox).Visibility_Lambda([this]() { return DetailsPage == TEXT("Connections") ? EVisibility::Visible : EVisibility::Collapsed; })
+                                        + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 10)
+                                        [ SAssignNew(WorkspaceBox, SEditableTextBox).Style(&ComposerStyle).Text(FText::FromString(Workspace))
+                                            .IsEnabled_Lambda([this]() { return Turns.IsEmpty() && !bSubmitting && !bHistoryBusy; })
+                                            .OnTextChanged_Lambda([this](const FText& T) { Workspace = T.ToString(); InvalidateContextPreview(); }) ]
+                                        + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8)
+                                        [ SNew(SButton).ButtonStyle(&QuietButtonStyle).Text(FText::FromString(TEXT("Refresh connections")))
+                                            .IsEnabled_Lambda([this]() { return bBridgeOnline && !bSubmitting && !bRefreshing; })
+                                            .OnClicked_Lambda([this]() { Refresh(); return FReply::Handled(); }) ]
+                                        + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 12)
+                                        [ SNew(SButton).ButtonStyle(&QuietButtonStyle).Text(FText::FromString(TEXT("Copy browser pairing")))
+                                            .IsEnabled_Lambda([this]() { return bBridgeOnline && Bridge->IsConfigured(); })
+                                            .OnClicked_Lambda([this]() { FPlatformApplicationMisc::ClipboardCopy(*Bridge->GetPairingJson()); return FReply::Handled(); }) ]
+                                        + SVerticalBox::Slot().AutoHeight()[ SAssignNew(ConnectionList, SVerticalBox) ] ]
+                                    + SVerticalBox::Slot().AutoHeight()
+                                    [ SNew(SVerticalBox).Visibility_Lambda([this]() { return DetailsPage == TEXT("Activity") ? EVisibility::Visible : EVisibility::Collapsed; })
+                                        + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 10)
+                                        [ SNew(SButton).ButtonStyle(&QuietButtonStyle).Text(FText::FromString(TEXT("Refresh activity")))
+                                            .IsEnabled_Lambda([this]() { return bBridgeOnline && !bDiagnosticsBusy; })
+                                            .OnClicked_Lambda([this]() { RefreshDiagnostics(); return FReply::Handled(); }) ]
+                                        + SVerticalBox::Slot().AutoHeight()
+                                        [ SAssignNew(DiagnosticsBox, SMultiLineEditableTextBox).Style(&CodeStyle).IsReadOnly(true).AutoWrapText(true)
+                                            .Text(FText::FromString(TEXT("Recent bridge activity and Editor errors."))) ] ]
+                                    + SVerticalBox::Slot().AutoHeight()
+                                    [ SNew(SVerticalBox).Visibility_Lambda([this]() { return DetailsPage == TEXT("Context") ? EVisibility::Visible : EVisibility::Collapsed; })
+                                        + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 10)
+                                        [ SNew(STextBlock).Text(FText::FromString(TEXT("The context sent with your next message."))).Font(Font(9)).ColorAndOpacity(Muted).AutoWrapText(true) ]
+                                        + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 10)
+                                        [ SNew(SButton).ButtonStyle(&QuietButtonStyle).Text(FText::FromString(TEXT("Refresh context")))
+                                            .OnClicked_Lambda([this]() { RefreshContextPreview(); return FReply::Handled(); }) ]
+                                        + SVerticalBox::Slot().AutoHeight()
+                                        [ SAssignNew(ContextPreviewBox, SMultiLineEditableTextBox).Style(&CodeStyle).IsReadOnly(true).AutoWrapText(true) ] ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ];
+    RebuildTranscript();
+    RebuildAgents();
+    RebuildApprovals();
+    RegisterActiveTimer(0.5f, FWidgetActiveTimerDelegate::CreateSP(this, &SNexusPanel::Poll));
+    Refresh();
+    PollApprovals();
+}
+
+SNexusPanel::~SNexusPanel() { Shutdown(); }
+void SNexusPanel::Shutdown()
+{
+    bShutdown = true;
+    if (Bridge)
+    {
+        Bridge->Post(TEXT("/v1/conversations/clear_all"), MakeShared<FJsonObject>(), FNexusResponse());
+        Bridge->Shutdown();
+    }
+    TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetStringField(TEXT("workspace"), Workspace);
+    TSharedRef<FJsonObject> Options = MakeShared<FJsonObject>();
+    for (const auto& Pair : ModelChoices)
+    {
+        TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
+        Entry->SetStringField(TEXT("model"), Pair.Value);
+        Entry->SetStringField(TEXT("effort"), EffortChoices.FindRef(Pair.Key));
+        Options->SetObjectField(Pair.Key, Entry);
+    }
+    Data->SetObjectField(TEXT("provider_options"), Options);
+    FString Source;
+    FJsonSerializer::Serialize(Data, TJsonWriterFactory<>::Create(&Source));
+    const FString Directory = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("MotionSmithNexus"));
+    IFileManager::Get().MakeDirectory(*Directory, true);
+    FFileHelper::SaveStringToFile(Source, *FPaths::Combine(Directory, TEXT("panel.json")), FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+}
+
+void SNexusPanel::SaveConversation()
+{
+    TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetStringField(TEXT("conversation_id"), Conversation);
+    Data->SetStringField(TEXT("transcript"), Log);
+    Data->SetStringField(TEXT("title"), ConversationTitle);
+    Data->SetStringField(TEXT("workspace"), Workspace);
+    TSharedRef<FJsonObject> Options = MakeShared<FJsonObject>();
+    for (const auto& Pair : ModelChoices)
+    {
+        TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
+        Entry->SetStringField(TEXT("model"), Pair.Value);
+        Entry->SetStringField(TEXT("effort"), EffortChoices.FindRef(Pair.Key));
+        Options->SetObjectField(Pair.Key, Entry);
+    }
+    Data->SetObjectField(TEXT("provider_options"), Options);
+    TArray<TSharedPtr<FJsonValue>> Jobs;
+    for (const auto& Pair : Turns)
+    {
+        TSharedRef<FJsonObject> Job = MakeShared<FJsonObject>();
+        Job->SetStringField(TEXT("id"), Pair.Key);
+        Job->SetStringField(TEXT("provider"), Pair.Value.Provider);
+        Job->SetNumberField(TEXT("cursor"), Pair.Value.Cursor);
+        Job->SetBoolField(TEXT("writing"), Pair.Value.bWriting);
+        Jobs.Add(MakeShared<FJsonValueObject>(Job));
+    }
+    Data->SetArrayField(TEXT("jobs"), Jobs);
+    FString Source;
+    FJsonSerializer::Serialize(Data, TJsonWriterFactory<>::Create(&Source));
+    const FString Directory = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("MotionSmithNexus"));
+    IFileManager::Get().MakeDirectory(*Directory, true);
+    FFileHelper::SaveStringToFile(Source, *FPaths::Combine(Directory, TEXT("panel.json")), FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+}
+
+void SNexusPanel::Append(const FString& Text)
+{
+    Log = (Log + Text + LINE_TERMINATOR).Right(60000);
+    RebuildTranscript();
+    SaveConversation();
+}
+
+void SNexusPanel::Refresh()
+{
+    if (bRefreshing) return;
+    if (const auto Process = FNexusBridgeProcess::Get())
+    {
+        if (!Process->IsOnline())
+        {
+            MarkDisconnected(Process->GetStatus());
+            return;
+        }
+    }
+    FString Error;
+    if (!Bridge->LoadEndpoint(Error)) { MarkDisconnected(Error); return; }
+    bRefreshing = true;
+    Status = TEXT("Checking CLI versions and account logins...");
+    Bridge->Get(TEXT("/v1/providers?refresh=1"), FNexusResponse::CreateSP(this, &SNexusPanel::OnProviders));
+}
+
+void SNexusPanel::OnProviders(bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error)
+{
+    bRefreshing = false;
+    if (!bOk) { MarkDisconnected(Error); return; }
+    const FString Previous = Selected ? Selected->Id : FString();
+    const bool bPrevAllowWrites = bAllowWrites;
+    Providers.Empty(); Selected.Reset();
+    const TArray<TSharedPtr<FJsonValue>>* Values;
+    if (!Data->TryGetArrayField(TEXT("providers"), Values)) { MarkDisconnected(TEXT("Invalid provider response")); return; }
+    for (const auto& Value : *Values)
+    {
+        const TSharedPtr<FJsonObject> Entry = Value->AsObject();
+        if (!Entry) continue;
+        TSharedPtr<FNexusProvider> Provider = MakeShared<FNexusProvider>();
+        Entry->TryGetStringField(TEXT("id"), Provider->Id);
+        Entry->TryGetStringField(TEXT("label"), Provider->Label);
+        Entry->TryGetStringField(TEXT("status"), Provider->Status);
+        Entry->TryGetStringField(TEXT("transport"), Provider->Transport);
+        Entry->TryGetStringField(TEXT("version"), Provider->Version);
+        Entry->TryGetStringField(TEXT("account_kind"), Provider->AccountKind);
+        Entry->TryGetStringField(TEXT("last_error"), Provider->LastError);
+        Entry->TryGetStringField(TEXT("login_hint"), Provider->LoginHint);
+        Entry->TryGetBoolField(TEXT("installed"), Provider->bInstalled);
+        Entry->TryGetBoolField(TEXT("available"), Provider->bAvailable);
+        Entry->TryGetBoolField(TEXT("can_write"), Provider->bCanWrite);
+        Entry->TryGetBoolField(TEXT("manual_model"), Provider->bManualModel);
+        auto DefaultModel = MakeShared<FNexusModel>();
+        DefaultModel->Label = TEXT("Default");
+        DefaultModel->Description = TEXT("Use the provider's default model and reasoning level");
+        Provider->Models.Add(DefaultModel);
+        const TArray<TSharedPtr<FJsonValue>>* Models;
+        if (Entry->TryGetArrayField(TEXT("models"), Models))
+            for (const auto& ModelValue : *Models)
+            {
+                const auto M = ModelValue->AsObject();
+                if (!M) continue;
+                auto Model = MakeShared<FNexusModel>();
+                M->TryGetStringField(TEXT("id"), Model->Id);
+                M->TryGetStringField(TEXT("label"), Model->Label);
+                M->TryGetStringField(TEXT("description"), Model->Description);
+                const TArray<TSharedPtr<FJsonValue>>* Efforts;
+                if (M->TryGetArrayField(TEXT("efforts"), Efforts))
+                    for (const auto& E : *Efforts) Model->Efforts.Add(MakeShared<FString>(E->AsString()));
+                Provider->Models.Add(Model);
+            }
+        if (Provider->Id.IsEmpty()) continue;
+        Providers.Add(Provider);
+        if (Provider->Id == Previous && Provider->bAvailable) Selected = Provider;
+    }
+    if (!Selected)
+        for (const auto& Provider : Providers) if (Provider->bAvailable) { Selected = Provider; break; }
+    ProviderBox->RefreshOptions();
+    if (Selected) ProviderBox->SetSelectedItem(Selected);
+    else ProviderBox->ClearSelection();
+    bAllowWrites = bPrevAllowWrites && Selected && Selected->bCanWrite;
+    RebuildAgents();
+    RebuildTranscript();
+    RebuildModels();
+    bBridgeOnline = true;
+    RebuildConnections();
+    Status = TEXT("Connected | account sessions and browser relays");
+    bTransportErrorShown = false;
+    SaveConversation();
+    LoadHistory();
+    RefreshDiagnostics();
+}
+
+FReply SNexusPanel::Send(bool bBroadcast)
+{
+    if (bSubmitting || !Turns.IsEmpty() || bRefreshing || bHistoryBusy) return FReply::Handled();
+    if (!bBridgeOnline) { Status = TEXT("Start the local bridge, then refresh connections."); return FReply::Handled(); }
+    const FString Prompt = PromptBox->GetText().ToString().TrimStartAndEnd();
+    if (Prompt.IsEmpty()) { Status = TEXT("Enter a message"); return FReply::Handled(); }
+    TArray<TSharedPtr<FJsonValue>> Ids;
+    if (bBroadcast)
+    {
+        for (const auto& Provider : Providers)
+            if (Provider->bAvailable) Ids.Add(MakeShared<FJsonValueString>(Provider->Id));
+    }
+    else if (Selected && Selected->bAvailable) Ids.Add(MakeShared<FJsonValueString>(Selected->Id));
+    if (Ids.IsEmpty()) { Status = TEXT("No connected provider"); return FReply::Handled(); }
+    TSharedRef<FJsonObject> Body = MakeShared<FJsonObject>();
+    Body->SetArrayField(TEXT("providers"), Ids);
+    Body->SetStringField(TEXT("conversation_id"), Conversation);
+    FString ActiveWorkspace = Workspace.TrimStartAndEnd();
+    if (!FPaths::DirectoryExists(ActiveWorkspace))
+    {
+        ActiveWorkspace = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
+        Workspace = ActiveWorkspace;
+    }
+    Body->SetStringField(TEXT("workspace"), ActiveWorkspace);
+    Body->SetStringField(TEXT("prompt"), Prompt);
+    TSharedRef<FJsonObject> Options = MakeShared<FJsonObject>();
+    for (const auto& Id : Ids)
+    {
+        const FString ProviderId = Id->AsString();
+        TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
+        Entry->SetStringField(TEXT("model"), ModelChoices.FindRef(ProviderId));
+        Entry->SetStringField(TEXT("effort"), EffortChoices.FindRef(ProviderId));
+        Options->SetObjectField(ProviderId, Entry);
+    }
+    Body->SetObjectField(TEXT("provider_options"), Options);
+    bSubmittingWrites = !bBroadcast && bAllowWrites && Selected && Selected->bCanWrite;
+    Body->SetStringField(TEXT("mode"), bSubmittingWrites ? TEXT("workspace-write") : TEXT("read-only"));
+    if (bIncludeContext || bIncludeErrors)
+    {
+        auto Context = ContextPreview.IsValid() ? ContextPreview.ToSharedRef() : CaptureRequestContext();
+        Body->SetObjectField(TEXT("context"), Context);
+    }
+    bSubmitting = true;
+    SubmittedPrompt = Prompt;
+    Status = TEXT("Sending...");
+    InvalidateContextPreview();
+    Append(TEXT("You: ") + Prompt);
+    Bridge->Post(TEXT("/v1/jobs"), Body, FNexusResponse::CreateSP(this, &SNexusPanel::OnSubmitted));
+    return FReply::Handled();
+}
+
+void SNexusPanel::OnSubmitted(bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error)
+{
+    bSubmitting = false;
+    if (!bOk) { Status = Error; Append(Error); SubmittedPrompt.Empty(); return; }
+    const TArray<TSharedPtr<FJsonValue>>* Jobs;
+    if (!Data->TryGetArrayField(TEXT("jobs"), Jobs)) { Status = TEXT("Invalid job response"); return; }
+    for (const auto& Value : *Jobs)
+    {
+        const TSharedPtr<FJsonObject> Job = Value->AsObject();
+        if (!Job) continue;
+        FString Id;
+        FNexusTurn Turn;
+        Turn.bWriting = bSubmittingWrites;
+        Job->TryGetStringField(TEXT("id"), Id);
+        Job->TryGetStringField(TEXT("provider"), Turn.Provider);
+        if (!Id.IsEmpty()) Turns.Add(Id, Turn);
+    }
+    if (!Turns.IsEmpty() && PromptBox->GetText().ToString().TrimStartAndEnd() == SubmittedPrompt)
+        PromptBox->SetText(FText::GetEmpty());
+    SubmittedPrompt.Empty();
+    Status = TEXT("Waiting for providers...");
+    bTransportErrorShown = false;
+    SaveConversation();
+}
+
+EActiveTimerReturnType SNexusPanel::Poll(double, float)
+{
+    if (bShutdown) return EActiveTimerReturnType::Stop;
+    if (const auto Process = FNexusBridgeProcess::Get())
+    {
+        const FString ProcessStatus = Process->GetStatus();
+        if (ProcessStatus != TEXT("BRIDGE ONLINE"))
+        {
+            if (bBridgeOnline) MarkDisconnected(ProcessStatus);
+            Status = ProcessStatus;
+        }
+        else if (!bBridgeOnline && !bRefreshing) Refresh();
+    }
+    PollApprovals();
+    TArray<FString> Ids;
+    Turns.GetKeys(Ids);
+    for (const FString& Id : Ids)
+    {
+        FNexusTurn* Turn = Turns.Find(Id);
+        if (!Turn || Turn->bPolling) continue;
+        Turn->bPolling = true;
+        Bridge->Get(FString::Printf(TEXT("/v1/jobs/%s?after=%d"), *Id, Turn->Cursor),
+            FNexusResponse::CreateSPLambda(this, [this, Id](bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error)
+            { OnPolled(Id, bOk, Data, Error); }));
+    }
+    return EActiveTimerReturnType::Continue;
+}
+
+void SNexusPanel::PollApprovals()
+{
+    if (bShutdown || bApprovalsBusy || !bBridgeOnline) return;
+    bApprovalsBusy = true;
+    Bridge->Get(TEXT("/v1/editor/approvals"), FNexusResponse::CreateSPLambda(this,
+        [this](bool bOk, const TSharedPtr<FJsonObject>& Data, const FString&)
+        {
+            bApprovalsBusy = false;
+            if (!bOk || !Data.IsValid()) return;
+            const TArray<TSharedPtr<FJsonValue>>* ApprovalsJson;
+            if (!Data->TryGetArrayField(TEXT("approvals"), ApprovalsJson)) return;
+
+            TArray<FNexusPendingApproval> NewApprovals;
+            for (const auto& Val : *ApprovalsJson)
+            {
+                const TSharedPtr<FJsonObject> Obj = Val->AsObject();
+                if (!Obj) continue;
+                FNexusPendingApproval Appr;
+                Obj->TryGetStringField(TEXT("id"), Appr.Id);
+                Obj->TryGetStringField(TEXT("tool"), Appr.Tool);
+                const TSharedPtr<FJsonObject>* ArgsObj;
+                if (Obj->TryGetObjectField(TEXT("arguments"), ArgsObj) && ArgsObj && ArgsObj->IsValid())
+                {
+                    FString PrettyArgs;
+                    auto Writer = TJsonWriterFactory<TCHAR, TPrettyJsonPrintPolicy<TCHAR>>::Create(&PrettyArgs);
+                    FJsonSerializer::Serialize((*ArgsObj).ToSharedRef(), Writer);
+                    Appr.FormattedArguments = PrettyArgs;
+                }
+                else
+                {
+                    Appr.FormattedArguments = TEXT("{}");
+                }
+                const TSharedPtr<FJsonObject>* Preview;
+                const TSharedPtr<FJsonObject>* PreviewData;
+                const TArray<TSharedPtr<FJsonValue>>* Changes;
+                bool bPreviewSuccess = false;
+                if (Obj->TryGetObjectField(TEXT("preview"), Preview) && (*Preview)->TryGetBoolField(TEXT("success"), bPreviewSuccess) && bPreviewSuccess && (*Preview)->TryGetObjectField(TEXT("data"), PreviewData) &&
+                    (*PreviewData)->TryGetArrayField(TEXT("changes"), Changes) && Changes->Num() > 0)
+                {
+                    Appr.Changes = *Changes;
+                    Appr.FormattedArguments.Empty();
+                    auto Format = [](const TSharedPtr<FJsonValue>& V)
+                    {
+                        FString Result;
+                        if (V) FJsonSerializer::Serialize(V.ToSharedRef(), TEXT(""), TJsonWriterFactory<>::Create(&Result));
+                        return Result;
+                    };
+                    for (const auto& Change : *Changes)
+                    {
+                        const auto Row = Change->AsObject();
+                        if (!Row) continue;
+                        FString Target, Field;
+                        Row->TryGetStringField(TEXT("target"), Target); Row->TryGetStringField(TEXT("field"), Field);
+                        Appr.FormattedArguments += Target + TEXT(" · ") + Field + TEXT(": ") + Format(Row->TryGetField(TEXT("before"))) +
+                            TEXT(" → ") + Format(Row->TryGetField(TEXT("after"))) + TEXT("\n");
+                    }
+                }
+                if (!Appr.Id.IsEmpty()) NewApprovals.Add(Appr);
+            }
+
+            bool bChanged = NewApprovals.Num() != PendingApprovals.Num();
+            if (!bChanged)
+            {
+                for (int32 i = 0; i < NewApprovals.Num(); ++i)
+                {
+                    if (NewApprovals[i].Id != PendingApprovals[i].Id || NewApprovals[i].FormattedArguments != PendingApprovals[i].FormattedArguments)
+                    {
+                        bChanged = true;
+                        break;
+                    }
+                }
+            }
+
+            if (bChanged)
+            {
+                PendingApprovals = MoveTemp(NewApprovals);
+                RebuildApprovals();
+            }
+        }));
+}
+
+void SNexusPanel::RebuildApprovals()
+{
+    if (!ApprovalContainer.IsValid()) return;
+    ApprovalContainer->ClearChildren();
+    using namespace NexusVisual;
+
+    for (const auto& Appr : PendingApprovals)
+    {
+        const FString Id = Appr.Id;
+        const FString ToolName = Appr.Tool;
+        const FString ArgsText = Appr.FormattedArguments;
+        TSharedRef<SWidget> PreviewWidget = SNew(SMultiLineEditableTextBox).Style(&CodeStyle).IsReadOnly(true).AutoWrapText(true).Text(FText::FromString(ArgsText));
+        if (!Appr.Changes.IsEmpty())
+        {
+            auto Grid = SNew(SGridPanel).FillColumn(0, 1).FillColumn(1, 1).FillColumn(2, 1);
+            const TCHAR* Headers[] = {TEXT("Hedef · Alan"), TEXT("Önce"), TEXT("Sonra")};
+            for (int32 Column = 0; Column < 3; ++Column)
+                Grid->AddSlot(Column, 0).Padding(4)[ SNew(STextBlock).Text(FText::FromString(Headers[Column])).Font(Font(9, true)).ColorAndOpacity(Gold) ];
+            int32 RowIndex = 1;
+            for (const auto& Change : Appr.Changes)
+            {
+                const auto Row = Change->AsObject();
+                if (!Row) continue;
+                FString Target, Field, Before, After;
+                Row->TryGetStringField(TEXT("target"), Target); Row->TryGetStringField(TEXT("field"), Field);
+                const auto BeforeValue = Row->TryGetField(TEXT("before")), AfterValue = Row->TryGetField(TEXT("after"));
+                if (BeforeValue) FJsonSerializer::Serialize(BeforeValue.ToSharedRef(), TEXT(""), TJsonWriterFactory<>::Create(&Before));
+                if (AfterValue) FJsonSerializer::Serialize(AfterValue.ToSharedRef(), TEXT(""), TJsonWriterFactory<>::Create(&After));
+                const FString Cells[] = {Target + TEXT(" · ") + Field, Before, After};
+                for (int32 Column = 0; Column < 3; ++Column)
+                    Grid->AddSlot(Column, RowIndex).Padding(4)[ SNew(STextBlock).Text(FText::FromString(Cells[Column])).Font(Font(9)).ColorAndOpacity(Text).AutoWrapText(true) ];
+                ++RowIndex;
+            }
+            PreviewWidget = SNew(SScrollBox) + SScrollBox::Slot()[Grid];
+        }
+
+        ApprovalContainer->AddSlot().AutoHeight().Padding(0, 0, 0, 8)
+        [
+            SNew(SBorder)
+            .BorderImage(&CardBrush)
+            .Padding(12)
+            [
+                SNew(SVerticalBox)
+                + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
+                [
+                    SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().AutoWidth()
+                    [
+                        SNew(STextBlock)
+                        .Text(FText::FromString(TEXT("TOOL ONAYI GEREKLİ: ")))
+                        .Font(Font(10, true))
+                        .ColorAndOpacity(Gold)
+                    ]
+                    + SHorizontalBox::Slot().FillWidth(1)
+                    [
+                        SNew(STextBlock)
+                        .Text(FText::FromString(ToolName))
+                        .Font(Font(10, true))
+                        .ColorAndOpacity(Text)
+                        .AutoWrapText(true)
+                    ]
+                ]
+                + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8)
+                [
+                    SNew(SBox).MaxDesiredHeight(160)
+                    [
+                        PreviewWidget
+                    ]
+                ]
+                + SVerticalBox::Slot().AutoHeight()
+                [
+                    SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().FillWidth(1)
+                    + SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 8, 0)
+                    [
+                        SNew(SButton)
+                        .ButtonStyle(&QuietButtonStyle)
+                        .OnClicked_Lambda([this, Id]() { RejectCall(Id); return FReply::Handled(); })
+                        [
+                            SNew(STextBlock).Text(FText::FromString(TEXT("Reddet"))).Font(Font(10)).ColorAndOpacity(Text)
+                        ]
+                    ]
+                    + SHorizontalBox::Slot().AutoWidth()
+                    [
+                        SNew(SButton)
+                        .ButtonStyle(&PrimaryButtonStyle)
+                        .OnClicked_Lambda([this, Id]() { ApproveCall(Id); return FReply::Handled(); })
+                        [
+                            SNew(STextBlock).Text(FText::FromString(TEXT("Onayla"))).Font(Font(10, true)).ColorAndOpacity(Color(TEXT("17140C")))
+                        ]
+                    ]
+                ]
+            ]
+        ];
+    }
+}
+
+void SNexusPanel::ApproveCall(const FString& Id)
+{
+    auto Body = MakeShared<FJsonObject>();
+    Bridge->Post(FString::Printf(TEXT("/v1/editor/calls/%s/approve"), *Id), Body,
+        FNexusResponse::CreateSPLambda(this, [this](bool bOk, const TSharedPtr<FJsonObject>&, const FString& Error)
+        {
+            if (bOk)
+            {
+                Append(TEXT("Onaylandı: tool çalıştırılıyor..."));
+            }
+            else
+            {
+                Append(TEXT("Onay başarısız: ") + Error);
+            }
+            PollApprovals();
+        }));
+}
+
+void SNexusPanel::RejectCall(const FString& Id)
+{
+    auto Body = MakeShared<FJsonObject>();
+    Body->SetStringField(TEXT("reason"), TEXT("Tool call rejected by user in Nexus Panel"));
+    Bridge->Post(FString::Printf(TEXT("/v1/editor/calls/%s/reject"), *Id), Body,
+        FNexusResponse::CreateSPLambda(this, [this](bool bOk, const TSharedPtr<FJsonObject>&, const FString& Error)
+        {
+            if (bOk)
+            {
+                Append(TEXT("Reddedildi: tool çağrısı iptal edildi."));
+            }
+            else
+            {
+                Append(TEXT("Ret başarısız: ") + Error);
+            }
+            PollApprovals();
+        }));
+}
+
+void SNexusPanel::OnPolled(const FString& Id, bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error)
+{
+    FNexusTurn* Turn = Turns.Find(Id);
+    if (!Turn) return;
+    Turn->bPolling = false;
+    if (!bOk)
+    {
+        MarkDisconnected(Error);
+        if (!bTransportErrorShown) { Append(Error); bTransportErrorShown = true; }
+        if (Error == TEXT("Unknown job")) { Turns.Remove(Id); SaveConversation(); }
+        return;
+    }
+    bTransportErrorShown = false;
+    bBridgeOnline = true;
+    const TArray<TSharedPtr<FJsonValue>>* Events = nullptr;
+    if (Data->TryGetArrayField(TEXT("events"), Events))
+    {
+        for (const auto& Value : *Events)
+        {
+            const TSharedPtr<FJsonObject> Event = Value->AsObject();
+            FString Text;
+            if (Event && Event->TryGetStringField(TEXT("text"), Text))
+            {
+                FString Type;
+                Event->TryGetStringField(TEXT("type"), Type);
+                if (Type == TEXT("tool_call") || Type == TEXT("tool_result")) Text = TEXT("🔧 ") + Type + TEXT(" ") + Text.Replace(TEXT("\n"), TEXT(" "));
+                if (Type == TEXT("error")) Text = TEXT("Error: ") + Text;
+                Append(TEXT("[") + Turn->Provider + TEXT("] ") + Text);
+            }
+        }
+    }
+    if (DetailsPage == TEXT("Activity") && Events && !Events->IsEmpty()) RefreshDiagnostics();
+    double Cursor = Turn->Cursor;
+    Data->TryGetNumberField(TEXT("cursor"), Cursor);
+    Turn->Cursor = static_cast<int32>(Cursor);
+    FString State;
+    FString Mode;
+    if (Data->TryGetStringField(TEXT("mode"), Mode)) Turn->bWriting = Mode == TEXT("workspace-write");
+    Data->TryGetStringField(TEXT("status"), State);
+    Status = Turn->Provider + TEXT(": ") + State;
+    if (State == TEXT("completed") || State == TEXT("failed") || State == TEXT("cancelled"))
+    {
+        FString LastError;
+        Data->TryGetStringField(TEXT("connection_error"), LastError);
+        for (const auto& Provider : Providers)
+            if (Provider->Id == Turn->Provider && State != TEXT("cancelled")) Provider->LastError = LastError;
+        Turns.Remove(Id);
+        RebuildConnections();
+        RebuildAgents();
+        LoadHistory();
+        RefreshDiagnostics();
+    }
+    SaveConversation();
+}
+
+FReply SNexusPanel::Cancel()
+{
+    TArray<FString> Ids;
+    Turns.GetKeys(Ids);
+    for (const auto& Id : Ids)
+    {
+        Bridge->Post(TEXT("/v1/jobs/") + Id + TEXT("/cancel"), MakeShared<FJsonObject>(),
+            FNexusResponse::CreateSPLambda(this, [this](bool bOk, const TSharedPtr<FJsonObject>&, const FString& Error)
+            { if (!bOk) Append(Error); }));
+    }
+    return FReply::Handled();
+}
+
+
+FReply SNexusPanel::NewConversation()
+{
+    if (!Turns.IsEmpty() || bSubmitting || bHistoryBusy) return FReply::Handled();
+    SaveConversation();
+    Conversation = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphens);
+    ConversationTitle = TEXT("New conversation");
+    InvalidateContextPreview();
+    if (TitleBox) TitleBox->SetText(FText::FromString(ConversationTitle));
+    if (HistoryBox) HistoryBox->ClearSelection();
+    Log.Empty();
+    Append(TEXT("New conversation"));
+    return FReply::Handled();
+}
+
+TSharedRef<FJsonObject> SNexusPanel::CaptureRequestContext() const
+{
+    auto Context = bIncludeContext ? FNexusEditorContext::Capture() : MakeShared<FJsonObject>();
+    if (bIncludeErrors) Context->SetArrayField(TEXT("output_log"), FNexusEditorContext::CaptureOutputErrors());
+    return Context;
+}
+
+void SNexusPanel::RefreshContextPreview()
+{
+    if (bSubmitting || !Turns.IsEmpty() || !ContextPreviewBox) return;
+    ContextPreview = CaptureRequestContext();
+    FString Json;
+    FJsonSerializer::Serialize(ContextPreview.ToSharedRef(), TJsonWriterFactory<TCHAR, TPrettyJsonPrintPolicy<TCHAR>>::Create(&Json));
+    ContextPreviewBox->SetText(FText::FromString(Json));
+}
+
+void SNexusPanel::InvalidateContextPreview()
+{
+    ContextPreview.Reset();
+    if (ContextPreviewBox) ContextPreviewBox->SetText(FText::FromString(TEXT("No captured preview. Refresh to inspect context before the next request.")));
+}
+
+FString SNexusPanel::BuildToolActivityText() const
+{
+    FString Text = TEXT("TOOL CALLS / RESULTS (current conversation)\n");
+    TArray<FString> Lines;
+    Log.ParseIntoArrayLines(Lines);
+    bool bFound = false;
+    for (const FString& Line : Lines)
+    {
+        if (Line.StartsWith(TEXT("[")) &&
+            (Line.Contains(TEXT("] 🔧 tool_call ")) || Line.Contains(TEXT("] 🔧 tool_result "))))
+        {
+            Text += Line + TEXT("\n\n");
+            bFound = true;
+        }
+    }
+    if (!bFound) Text += TEXT("No tool activity in this conversation.\n");
+    return Text + TEXT("\n");
+}
+
+void SNexusPanel::RefreshDiagnostics()
+{
+    if (!DiagnosticsBox || bDiagnosticsBusy) return;
+    FString EditorText = TEXT("EDITOR WARNINGS / ERRORS (last 20; messages truncated to 256 characters)\n");
+    const auto Errors = FNexusEditorContext::CaptureOutputErrors();
+    for (const auto& Value : Errors)
+    {
+        const auto Entry = Value->AsObject();
+        EditorText += Entry->GetStringField(TEXT("time")) + TEXT(" [") + Entry->GetStringField(TEXT("level")) + TEXT("] ")
+            + Entry->GetStringField(TEXT("category")) + TEXT(": ") + Entry->GetStringField(TEXT("message")) + TEXT("\n");
+    }
+    if (Errors.IsEmpty()) EditorText += TEXT("No retained warnings or errors.\n");
+    DiagnosticsBox->SetText(FText::FromString(BuildToolActivityText() + EditorText));
+    if (!bBridgeOnline) return;
+    bDiagnosticsBusy = true;
+    Bridge->Get(TEXT("/v1/logs?limit=50"), FNexusResponse::CreateSPLambda(this,
+        [this, EditorText](bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error)
+        {
+            bDiagnosticsBusy = false;
+            FString Text = TEXT("BRIDGE ACTIVITY (last 50; UTC)\n");
+            if (!bOk) Text += Error + TEXT("\n");
+            else
+            {
+                const TArray<TSharedPtr<FJsonValue>>* Lines;
+                if (Data->TryGetArrayField(TEXT("logs"), Lines))
+                    for (const auto& Value : *Lines)
+                    {
+                        const auto Entry = Value->AsObject();
+                        if (!Entry) continue;
+                        FString Time, Event, Provider, Job, State, Reason;
+                        Entry->TryGetStringField(TEXT("time"), Time); Entry->TryGetStringField(TEXT("event"), Event);
+                        Entry->TryGetStringField(TEXT("provider"), Provider); Entry->TryGetStringField(TEXT("job"), Job);
+                        Entry->TryGetStringField(TEXT("status"), State);
+                        Entry->TryGetStringField(TEXT("reason"), Reason);
+                        Text += Time + TEXT(" ") + Event + TEXT(" ") + Provider + TEXT(" ") + Job.Left(8) + TEXT(" ") + State
+                            + (Reason.IsEmpty() ? TEXT("") : TEXT(" | ") + Reason) + TEXT("\n");
+                    }
+                FString LogError;
+                Data->TryGetStringField(TEXT("error"), LogError);
+                if (!LogError.IsEmpty()) Text += LogError + TEXT("\n");
+            }
+            DiagnosticsBox->SetText(FText::FromString(BuildToolActivityText() + Text + TEXT("\n") + EditorText));
+        }));
+}
+
+void SNexusPanel::LoadHistory()
+{
+    if (!bBridgeOnline || bHistoryBusy) return;
+    bHistoryBusy = true;
+    Bridge->Get(TEXT("/v1/conversations"), FNexusResponse::CreateSPLambda(this,
+        [this](bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error)
+        {
+            bHistoryBusy = false;
+            if (!bOk) { Status = Error; return; }
+            const TArray<TSharedPtr<FJsonValue>>* Values;
+            if (!Data->TryGetArrayField(TEXT("conversations"), Values)) { Status = TEXT("Invalid conversation history"); return; }
+            History.Empty();
+            TSharedPtr<FNexusConversation> Current;
+            for (const auto& Value : *Values)
+            {
+                const auto Entry = Value->AsObject();
+                if (!Entry) continue;
+                auto Item = MakeShared<FNexusConversation>();
+                Entry->TryGetStringField(TEXT("id"), Item->Id);
+                Entry->TryGetStringField(TEXT("title"), Item->Title);
+                double Updated = 0;
+                Entry->TryGetNumberField(TEXT("updated"), Updated);
+                Item->Subtitle = FDateTime::FromUnixTimestamp(static_cast<int64>(Updated)).ToString(TEXT("%Y-%m-%d %H:%M")) + TEXT(" UTC");
+                const TArray<TSharedPtr<FJsonValue>>* Ids;
+                if (Entry->TryGetArrayField(TEXT("providers"), Ids))
+                    for (const auto& Id : *Ids) Item->Subtitle += TEXT(" | ") + Id->AsString();
+                History.Add(Item);
+                if (Item->Id == Conversation) Current = Item;
+            }
+            HistoryBox->RefreshOptions();
+            if (Current)
+            {
+                ConversationTitle = Current->Title;
+                TitleBox->SetText(FText::FromString(ConversationTitle));
+                HistoryBox->SetSelectedItem(Current);
+                SaveConversation();
+            }
+            else HistoryBox->ClearSelection();
+        }));
+}
+
+void SNexusPanel::OpenConversation(TSharedPtr<FNexusConversation> Item)
+{
+    if (!Item || Item->Id == Conversation || !bBridgeOnline || bHistoryBusy || bSubmitting || !Turns.IsEmpty()) return;
+    bHistoryBusy = true;
+    SaveConversation();
+    Bridge->Get(TEXT("/v1/conversations/") + FGenericPlatformHttp::UrlEncode(Item->Id), FNexusResponse::CreateSPLambda(this,
+        [this, Item](bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error)
+        {
+            bHistoryBusy = false;
+            if (!bOk) { Status = Error; return; }
+            Conversation = Item->Id;
+            ConversationTitle = Item->Title;
+            Data->TryGetStringField(TEXT("workspace"), Workspace);
+            Data->TryGetStringField(TEXT("transcript"), Log);
+            ModelChoices.Empty(); EffortChoices.Empty();
+            const TSharedPtr<FJsonObject>* Options;
+            if (Data->TryGetObjectField(TEXT("provider_options"), Options))
+                for (const auto& Pair : (*Options)->Values)
+                {
+                    const auto Entry = Pair.Value->AsObject();
+                    FString Model, Effort;
+                    if (Entry && Entry->TryGetStringField(TEXT("model"), Model)) ModelChoices.Add(FString(Pair.Key.ToView()), Model);
+                    if (Entry && Entry->TryGetStringField(TEXT("effort"), Effort)) EffortChoices.Add(FString(Pair.Key.ToView()), Effort);
+                }
+            const TArray<TSharedPtr<FJsonValue>>* Jobs;
+            if (Data->TryGetArrayField(TEXT("jobs"), Jobs))
+                for (const auto& Value : *Jobs)
+                {
+                    const auto Job = Value->AsObject();
+                    if (!Job) continue;
+                    FString Id;
+                    FNexusTurn Turn;
+                    double Cursor = 0;
+                    Job->TryGetStringField(TEXT("id"), Id);
+                    Job->TryGetStringField(TEXT("provider"), Turn.Provider);
+                    Job->TryGetNumberField(TEXT("cursor"), Cursor);
+                    FString Mode;
+                    Job->TryGetStringField(TEXT("mode"), Mode);
+                    Turn.bWriting = Mode == TEXT("workspace-write");
+                    Turn.Cursor = static_cast<int32>(Cursor);
+                    if (!Id.IsEmpty()) Turns.Add(Id, Turn);
+                }
+            bAllowWrites = false;
+            InvalidateContextPreview();
+            WorkspaceBox->SetText(FText::FromString(Workspace));
+            FString LastProvider;
+            Data->TryGetStringField(TEXT("last_provider"), LastProvider);
+            for (const auto& Provider : Providers)
+                if (Provider->Id == LastProvider && Provider->bAvailable) { ProviderBox->SetSelectedItem(Provider); break; }
+            PromptBox->SetText(FText::GetEmpty());
+            TitleBox->SetText(FText::FromString(ConversationTitle));
+            RebuildTranscript(); RebuildModels(); RebuildAgents();
+            SaveConversation();
+            Status = TEXT("Conversation restored");
+        }));
+}
+
+FReply SNexusPanel::RenameConversation()
+{
+    if (bHistoryBusy || bSubmitting || !Turns.IsEmpty()) return FReply::Handled();
+    const FString Title = TitleBox->GetText().ToString().TrimStartAndEnd();
+    if (Title.IsEmpty() || Title.Len() > 120) { Status = TEXT("Title must contain 1..120 characters"); return FReply::Handled(); }
+    bHistoryBusy = true;
+    auto Body = MakeShared<FJsonObject>();
+    Body->SetStringField(TEXT("title"), Title);
+    Bridge->Post(TEXT("/v1/conversations/") + FGenericPlatformHttp::UrlEncode(Conversation) + TEXT("/rename"), Body,
+        FNexusResponse::CreateSPLambda(this, [this](bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error)
+        {
+            bHistoryBusy = false;
+            if (!bOk) { Status = Error; return; }
+            Data->TryGetStringField(TEXT("title"), ConversationTitle);
+            SaveConversation(); LoadHistory();
+        }));
+    return FReply::Handled();
+}
+
+FReply SNexusPanel::DeleteConversation()
+{
+    if (bHistoryBusy || bSubmitting || !Turns.IsEmpty()) return FReply::Handled();
+    if (FMessageDialog::Open(EAppMsgType::YesNo, FText::FromString(TEXT("Delete this conversation from Nexus history? This removes its saved transcript and Nexus resume links."))) != EAppReturnType::Yes)
+        return FReply::Handled();
+    bHistoryBusy = true;
+    Bridge->Post(TEXT("/v1/conversations/") + FGenericPlatformHttp::UrlEncode(Conversation) + TEXT("/delete"), MakeShared<FJsonObject>(),
+        FNexusResponse::CreateSPLambda(this, [this](bool bOk, const TSharedPtr<FJsonObject>&, const FString& Error)
+        {
+            bHistoryBusy = false;
+            if (!bOk) { Status = Error; return; }
+            NewConversation(); LoadHistory();
+        }));
+    return FReply::Handled();
+}
+
+void SNexusPanel::MarkDisconnected(const FString& Error)
+{
+    bBridgeOnline = false;
+    bRefreshing = false;
+    Status = Error;
+    for (const auto& Provider : Providers)
+    {
+        Provider->bAvailable = false;
+        Provider->Status = TEXT("Bridge offline");
+        Provider->LastError = Error;
+    }
+    if (ProviderBox) ProviderBox->RefreshOptions();
+    RebuildAgents();
+    RebuildConnections();
+}
+
+void SNexusPanel::RebuildConnections()
+{
+    if (!ConnectionList) return;
+    using namespace NexusVisual;
+    ConnectionList->ClearChildren();
+    if (!bBridgeOnline)
+    {
+        ConnectionList->AddSlot().AutoHeight().Padding(0, 0, 0, 8)
+        [ SNew(STextBlock).Font(Font(9)).ColorAndOpacity(Gold).AutoWrapText(true)
+            .Text_Lambda([]() { const auto Process = FNexusBridgeProcess::Get(); return FText::FromString(Process ? Process->GetStatus() : TEXT("Bridge offline")); }) ];
+        ConnectionList->AddSlot().AutoHeight()
+        [ SNew(SButton).ButtonStyle(&QuietButtonStyle)
+            .OnClicked_Lambda([this]() { if (const auto Process = FNexusBridgeProcess::Get()) Process->Restart(); Refresh(); return FReply::Handled(); })
+            [ SNew(STextBlock).Text(FText::FromString(TEXT("Yeniden başlat"))).Font(Font(9)).ColorAndOpacity(Text) ] ];
+    }
+    for (const auto& Provider : Providers)
+    {
+        const FString Version = Provider->Transport == TEXT("relay") ? TEXT("Relay")
+            : (Provider->bInstalled ? TEXT("CLI ") + (Provider->Version.IsEmpty() ? TEXT("version unknown") : Provider->Version) : TEXT("Not installed"));
+        FString Detail = Version + TEXT(" | ") + Provider->AccountKind + TEXT(" | ") + Provider->Status;
+        if (!Provider->LastError.IsEmpty()) Detail += TEXT("\n") + Provider->LastError;
+        if (!Provider->bAvailable && !Provider->LoginHint.IsEmpty()) Detail += TEXT("\n") + Provider->LoginHint;
+        ConnectionList->AddSlot().AutoHeight().Padding(0, 0, 0, 6)
+        [ SNew(SBorder).BorderImage(&CardBrush).Padding(9, 7)
+            [ SNew(SVerticalBox)
+                + SVerticalBox::Slot().AutoHeight()
+                [ SNew(STextBlock).Text(FText::FromString(Provider->Label)).Font(Font(9, true)).ColorAndOpacity(Provider->bAvailable ? Green : Muted) ]
+                + SVerticalBox::Slot().AutoHeight().Padding(0, 3, 0, 0)
+                [ SNew(STextBlock).Text(FText::FromString(Detail)).Font(Font(8)).ColorAndOpacity(Muted).AutoWrapText(true) ] ] ];
+    }
+}
+
+void SNexusPanel::RebuildModels()
+{
+    if (!ModelControls) return;
+    ModelControls->ClearChildren();
+    if (!Selected || Selected->Models.IsEmpty()) return;
+    using namespace NexusVisual;
+    const auto Provider = Selected;
+    TSharedPtr<FNexusModel> Current = Provider->Models[0];
+    for (const auto& M : Provider->Models)
+        if (M->Id == ModelChoices.FindRef(Provider->Id)) Current = M;
+    if (!Provider->bManualModel) ModelChoices.Add(Provider->Id, Current->Id);
+    if (Provider->bManualModel && Current->Efforts.IsEmpty())
+        for (const FString E : {FString(TEXT("low")), FString(TEXT("medium")), FString(TEXT("high")), FString(TEXT("max"))})
+            Current->Efforts.Add(MakeShared<FString>(E));
+    if (!Current->Efforts.ContainsByPredicate([this, Provider](const auto& E) { return *E == EffortChoices.FindRef(Provider->Id); }))
+        EffortChoices.Add(Provider->Id, TEXT(""));
+    const bool bHasEfforts = !Current->Efforts.IsEmpty();
+    if (bHasEfforts && !Current->Efforts.ContainsByPredicate([](const auto& E) { return E->IsEmpty(); }))
+        Current->Efforts.Insert(MakeShared<FString>(), 0);
+
+    ModelControls->AddSlot().AutoHeight()
+    [ SNew(SWrapBox).UseAllottedSize(true)
+        + SWrapBox::Slot().Padding(0, 0, 6, 4)
+        [ SNew(SBox).WidthOverride(240)
+            [ SNew(SComboBox<TSharedPtr<FNexusModel>>).OptionsSource(&Provider->Models).InitiallySelectedItem(Current)
+                .ButtonStyle(&QuietButtonStyle).MaxListHeight(360)
+                .ToolTipText(FText::FromString(Current->Description))
+                .OnGenerateWidget_Lambda([this, Provider](TSharedPtr<FNexusModel> M) -> TSharedRef<SWidget>
+                {
+                    const bool bCurrent = M->Id == ModelChoices.FindRef(Provider->Id);
+                    return SNew(SBox).WidthOverride(320)
+                        [ SNew(SBorder).BorderImage(FAppStyle::GetBrush("NoBorder")).Padding(10, 8)
+                            [ SNew(SVerticalBox)
+                                + SVerticalBox::Slot().AutoHeight()
+                                [ SNew(STextBlock).Text(FText::FromString(M->Label)).Font(Font(10, bCurrent)).ColorAndOpacity(bCurrent ? Gold : Text) ]
+                                + SVerticalBox::Slot().AutoHeight().Padding(0, 4, 0, 0)
+                                [ SNew(STextBlock).Text(FText::FromString(M->Description)).Font(Font(8)).ColorAndOpacity(Muted).AutoWrapText(true) ] ] ];
+                })
+                .OnSelectionChanged_Lambda([this, Provider](TSharedPtr<FNexusModel> M, ESelectInfo::Type)
+                {
+                    if (!M) return;
+                    ModelChoices.Add(Provider->Id, M->Id);
+                    EffortChoices.Add(Provider->Id, TEXT(""));
+                    RebuildModels(); RebuildAgents(); SaveConversation();
+                })
+                [ SNew(STextBlock).Font(Font(10)).ColorAndOpacity(Text)
+                    .Text(FText::FromString(Provider->bManualModel && Current->Id != ModelChoices.FindRef(Provider->Id)
+                        ? TEXT("Custom: ") + ModelChoices.FindRef(Provider->Id) : Current->Label)) ] ] ]
+        + SWrapBox::Slot().Padding(0, 0, 6, 4)
+        [ SNew(SBox).WidthOverride(125)
+            [ SNew(SComboBox<TSharedPtr<FString>>).OptionsSource(&Current->Efforts).ButtonStyle(&QuietButtonStyle)
+                .IsEnabled(bHasEfforts).MaxListHeight(300)
+                .ToolTipText(FText::FromString(TEXT("Reasoning effort for the selected model.")))
+                .OnGenerateWidget_Lambda([](TSharedPtr<FString> E) -> TSharedRef<SWidget>
+                { return SNew(SBox).WidthOverride(150)[ SNew(STextBlock).Text(FText::FromString(E->IsEmpty() ? TEXT("Default effort") : *E))
+                    .Font(Font(10)).ColorAndOpacity(Text).Margin(FMargin(8, 6)) ]; })
+                .OnSelectionChanged_Lambda([this, Provider](TSharedPtr<FString> E, ESelectInfo::Type)
+                { if (E) { EffortChoices.Add(Provider->Id, *E); RebuildAgents(); SaveConversation(); } })
+                [ SNew(STextBlock).Font(Font(9)).ColorAndOpacity(Muted).Text_Lambda([this, Provider]()
+                    { const FString E = EffortChoices.FindRef(Provider->Id); return FText::FromString(E.IsEmpty() ? TEXT("Default effort") : E); }) ] ] ]
+        + SWrapBox::Slot().Padding(0, 0, 0, 4).VAlign(VAlign_Center)
+        [ SNew(STextBlock).Font(Font(8)).ColorAndOpacity(Muted)
+            .Text_Lambda([this]() { return FText::FromString(bAllowWrites ? TEXT("EDIT MODE") : TEXT("READ ONLY")); }) ] ];
+    if (Provider->bManualModel)
+        ModelControls->AddSlot().AutoHeight().Padding(0, 4, 0, 0)
+        [ SNew(SEditableTextBox).Style(&ComposerStyle).HintText(FText::FromString(TEXT("Model name in the connected app")))
+            .Text(FText::FromString(ModelChoices.FindRef(Provider->Id)))
+            .OnTextCommitted_Lambda([this, Provider](const FText& T, ETextCommit::Type)
+            { ModelChoices.Add(Provider->Id, T.ToString().TrimStartAndEnd()); RebuildModels(); SaveConversation(); }) ];
+}
+
+FReply SNexusPanel::CopyConversation()
+{
+    FPlatformApplicationMisc::ClipboardCopy(*Log);
+    Status = TEXT("Entire conversation copied");
+    return FReply::Handled();
+}
+
+FReply SNexusPanel::ToggleBridge()
+{
+    if (!Turns.IsEmpty() || bSubmitting || !PendingApprovals.IsEmpty()) return FReply::Handled();
+    if (const auto Process = FNexusBridgeProcess::Get())
+    {
+        const bool bEnable = !Process->IsEnabled() || !Process->IsOnline();
+        Process->SetEnabled(bEnable);
+        if (!bEnable)
+        {
+            Bridge->Reset();
+            bBridgeOnline = false;
+            bRefreshing = false;
+            bAllowWrites = false;
+            Status = TEXT("Bridge off");
+        }
+        else Status = TEXT("Bridge starting...");
+    }
+    return FReply::Handled();
+}
+
+void SNexusPanel::RebuildAgents()
+{
+    if (!AgentList) return;
+    using namespace NexusVisual;
+    AgentList->ClearChildren();
+    for (const auto& Provider : Providers)
+    {
+        const FString Caption = Provider->Status;
+
+        // Format selected model and effort info for the agent list
+        FString ActiveModel = ModelChoices.FindRef(Provider->Id);
+        FString ActiveEffort = EffortChoices.FindRef(Provider->Id);
+        FString ModelSubtitle;
+        if (!ActiveModel.IsEmpty())
+        {
+            for (const auto& M : Provider->Models)
+            {
+                if (M->Id == ActiveModel)
+                {
+                    ActiveModel = M->Label;
+                    break;
+                }
+            }
+            ModelSubtitle = ActiveModel;
+            if (!ActiveEffort.IsEmpty())
+            {
+                ModelSubtitle += TEXT(" (") + ActiveEffort + TEXT(")");
+            }
+        }
+
+        AgentList->AddSlot().AutoHeight().Padding(0, 0, 0, 8)
+        [
+            SNew(SBorder).BorderImage(Selected == Provider ? &SelectedBrush : &BackgroundBrush).Padding(1)
+            [
+                SNew(SButton).ButtonStyle(FAppStyle::Get(), "NoBorder").ContentPadding(FMargin(9, 11))
+                .IsEnabled(Provider->bAvailable)
+                .ToolTipText(FText::FromString(Provider->LastError.IsEmpty() ? Provider->Status : Provider->LastError + TEXT("\n") + Provider->LoginHint))
+                .OnClicked_Lambda([this, Provider]() { ProviderBox->SetSelectedItem(Provider); return FReply::Handled(); })
+                [
+                    SNew(SVerticalBox)
+                    + SVerticalBox::Slot().AutoHeight()
+                    [ SNew(STextBlock).Text(FText::FromString(Provider->Label)).Font(Font(10, true))
+                        .ColorAndOpacity(Selected == Provider ? Gold : Text).AutoWrapText(true) ]
+                    + SVerticalBox::Slot().AutoHeight().Padding(0, 4, 0, 0)
+                    [
+                        SNew(SHorizontalBox)
+                        + SHorizontalBox::Slot().AutoWidth()
+                        [ SNew(STextBlock).Text(FText::FromString(Caption)).Font(Font(8)).ColorAndOpacity(Provider->bAvailable ? Green : Muted) ]
+                        + SHorizontalBox::Slot().AutoWidth().Padding(6, 0, 0, 0)
+                        [
+                            SNew(STextBlock)
+                            .Text(FText::FromString(ModelSubtitle.IsEmpty() ? TEXT("") : TEXT("• ") + ModelSubtitle))
+                            .Font(Font(8))
+                            .ColorAndOpacity(Gold)
+                            .Visibility(ModelSubtitle.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible)
+                        ]
+                    ]
+                ]
+            ]
+        ];
+    }
+    if (Providers.IsEmpty())
+    {
+        AgentList->AddSlot().AutoHeight()
+        [ SNew(STextBlock).Text(FText::FromString(TEXT("Connect your workspace\nto discover agents."))).Font(Font(9)).ColorAndOpacity(Muted).AutoWrapText(true) ];
+    }
+}
+
+TSharedRef<SWidget> SNexusPanel::BuildMessageBody(const FString& Body)
+{
+    using namespace NexusVisual;
+    if (Body.StartsWith(TEXT("🔧 ")))
+    {
+        TSharedPtr<FJsonObject> ToolEvent;
+        const int32 JsonStart = Body.Find(TEXT("{"));
+        FString Name = TEXT("tool");
+        if (JsonStart != INDEX_NONE && FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Body.Mid(JsonStart)), ToolEvent) && ToolEvent)
+            ToolEvent->TryGetStringField(TEXT("name"), Name);
+        return SNew(SExpandableArea).InitiallyCollapsed(true)
+            .HeaderContent()[ SNew(STextBlock).Text(FText::FromString(TEXT("🔧 ") + Name + (Body.StartsWith(TEXT("🔧 tool_result")) ? TEXT(" · sonuç") : TEXT(" · çağrı")))).Font(Font(8)).ColorAndOpacity(Muted) ]
+            .BodyContent()[ SNew(SMultiLineEditableTextBox).Style(&CodeStyle).IsReadOnly(true).AutoWrapText(true).Text(FText::FromString(Body)) ];
+    }
+    struct FBlock { FString Text, Language; bool bCode = false; };
+    TArray<FBlock> Blocks;
+    TArray<FString> Lines;
+    Body.ParseIntoArray(Lines, TEXT("\n"), false);
+    FString Fence, Buffer, Language;
+    auto Flush = [&]()
+    {
+        if (!Buffer.IsEmpty() || !Fence.IsEmpty()) Blocks.Add({Buffer, Language, !Fence.IsEmpty()});
+        Buffer.Empty();
+    };
+    for (int32 Index = 0; Index < Lines.Num(); ++Index)
+    {
+        FString Line = Lines[Index];
+        Line.RemoveFromEnd(TEXT("\r"));
+        const FString Marker = FenceMarker(Line);
+        if (Fence.IsEmpty() && !Marker.IsEmpty())
+        {
+            Flush();
+            Fence = Marker;
+            Language = Line.TrimStart().Mid(Marker.Len()).TrimStartAndEnd().Left(32);
+        }
+        else if (ClosesFence(Line, Fence))
+        {
+            Flush(); Fence.Empty(); Language.Empty();
+        }
+        else
+        {
+            Buffer += Line;
+            if (Index < Lines.Num() - 1) Buffer += TEXT("\n");
+        }
+    }
+    Flush();
+    auto Content = SNew(SVerticalBox);
+    for (const FBlock& Block : Blocks)
+    {
+        if (!Block.bCode)
+        {
+            if (!Block.Text.TrimStartAndEnd().IsEmpty())
+                Content->AddSlot().AutoHeight().Padding(0, 0, 0, 6)
+                [ SNew(SMultiLineEditableTextBox).Style(&MessageStyle).IsReadOnly(true).AutoWrapText(true)
+                    .Text(FText::FromString(Block.Text.TrimEnd())) ];
+            continue;
+        }
+        Content->AddSlot().AutoHeight().Padding(0, 4, 0, 8)
+        [ SNew(SBorder).BorderImage(&SurfaceBrush).Padding(10)
+            [ SNew(SVerticalBox)
+                + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8)
+                [ SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
+                    [ SNew(STextBlock).Text(FText::FromString(Block.Language.IsEmpty() ? TEXT("CODE") : Block.Language)).Font(Font(8, true)).ColorAndOpacity(Muted) ]
+                    + SHorizontalBox::Slot().AutoWidth()
+                    [ SNew(SButton).ButtonStyle(&QuietButtonStyle)
+                        .OnClicked_Lambda([Code = Block.Text]() { FPlatformApplicationMisc::ClipboardCopy(*Code); return FReply::Handled(); })
+                        [ SNew(STextBlock).Text(FText::FromString(TEXT("Copy code"))).Font(Font(8)).ColorAndOpacity(Text) ] ] ]
+                + SVerticalBox::Slot().AutoHeight()
+                [ SNew(SBox).MinDesiredHeight(32).MaxDesiredHeight(240)
+                    [ SNew(SMultiLineEditableTextBox).Style(&CodeStyle).IsReadOnly(true).AutoWrapText(false).Text(FText::FromString(Block.Text)) ] ] ] ];
+    }
+    return Content;
+}
+
+void SNexusPanel::RebuildTranscript()
+{
+    if (!MessageList) return;
+    const bool bFollowLatest = !ChatScroll || DisplayedMessages == 0 ||
+        ChatScroll->GetScrollOffsetOfEnd() - ChatScroll->GetScrollOffset() < 32.0f;
+    using namespace NexusVisual;
+    struct FCard { FString Speaker, Body; int32 Turn = 0; bool bUser = false; bool bSystem = false; };
+    TArray<FCard> Cards;
+    TArray<FString> Lines;
+    FString Fence;
+    int32 TurnNumber = 0;
+    Log.ParseIntoArray(Lines, TEXT("\n"), false);
+    for (FString Line : Lines)
+    {
+        Line.RemoveFromEnd(TEXT("\r"));
+        if (Cards.IsEmpty() && Line == TEXT("New conversation")) continue;
+        FCard Card;
+        bool bStartsCard = false;
+        // Final status/error records also terminate an unfinished code fence.
+        if (!Fence.IsEmpty() && Line.StartsWith(TEXT("[")))
+        {
+            const int32 End = Line.Find(TEXT("] "));
+            const FString StatusText = End == INDEX_NONE ? FString() : Line.Mid(End + 2);
+            if (StatusText == TEXT("Turn completed") || StatusText == TEXT("Relay turn finished") ||
+                StatusText == TEXT("Turn cancelled") || StatusText.StartsWith(TEXT("Error: ")) || StatusText.StartsWith(TEXT("🔧 "))) Fence.Empty();
+        }
+        if (Fence.IsEmpty() && Line.StartsWith(TEXT("You: ")))
+        {
+            Card.Speaker = TEXT("YOU"); Card.Body = Line.Mid(5); Card.bUser = true; bStartsCard = true;
+        }
+        else if (Fence.IsEmpty() && Line.StartsWith(TEXT("[")))
+        {
+            const int32 End = Line.Find(TEXT("] "));
+            const FString Candidate = End != INDEX_NONE ? Line.Mid(1, End - 1) : FString();
+            const bool bProvider = Candidate == TEXT("codex") || Candidate == TEXT("claude") ||
+                Candidate == TEXT("antigravity") || Candidate.StartsWith(TEXT("browser.")) ||
+                Candidate.StartsWith(TEXT("external.")) ||
+                Providers.ContainsByPredicate([&Candidate](const auto& P) { return P->Id == Candidate; });
+            if (End != INDEX_NONE && bProvider)
+            {
+                Card.Speaker = Candidate.ToUpper(); Card.Body = Line.Mid(End + 2);
+                Card.bSystem = Card.Body == TEXT("Turn completed") || Card.Body == TEXT("Relay turn finished") || Card.Body == TEXT("Turn cancelled") || Card.Body.StartsWith(TEXT("Error: "));
+                bStartsCard = true;
+            }
+        }
+        const FString BodyLine = bStartsCard ? Card.Body : Line;
+        if (bStartsCard)
+        {
+            if (Card.bUser) ++TurnNumber;
+            Card.Turn = TurnNumber;
+            if (!Card.bUser && !Card.bSystem && !Card.Body.StartsWith(TEXT("🔧 ")) && !Cards.IsEmpty() &&
+                Cards.Last().Speaker == Card.Speaker && !Cards.Last().bSystem &&
+                !Cards.Last().Body.StartsWith(TEXT("🔧 ")) && Cards.Last().Turn == Card.Turn)
+                Cards.Last().Body += TEXT("\n\n") + Card.Body;
+            else Cards.Add(MoveTemp(Card));
+        }
+        else if (!Cards.IsEmpty()) Cards.Last().Body += TEXT("\n") + Line;
+        else if (!Line.IsEmpty()) { Card.Speaker = TEXT("NEXUS"); Card.Body = Line; Card.bSystem = true; Cards.Add(MoveTemp(Card)); }
+        if (Fence.IsEmpty()) Fence = FenceMarker(BodyLine);
+        else if (ClosesFence(BodyLine, Fence)) Fence.Empty();
+    }
+    MessageList->ClearChildren();
+    DisplayedMessages = 0;
+    for (const FCard& Card : Cards)
+    {
+        if (Card.Body.StartsWith(TEXT("🔧 ")))
+        {
+            continue;
+        }
+        ++DisplayedMessages;
+        if (Card.bSystem)
+        {
+            MessageList->AddSlot().AutoHeight().Padding(4, 0, 4, 12)
+            [ SNew(STextBlock).Text(FText::FromString(Card.Speaker + TEXT("  /  ") + Card.Body.TrimStartAndEnd()))
+                .Font(Font(8)).ColorAndOpacity(Card.Body.StartsWith(TEXT("Error: ")) ? Color(TEXT("ED8B8B")) : Muted).AutoWrapText(true) ];
+            continue;
+        }
+        FString CopyText;
+        if (Card.bUser) CopyText = Card.Body;
+        else for (const FCard& Part : Cards)
+            if (Part.Turn == Card.Turn && Part.Speaker == Card.Speaker && !Part.bSystem && !Part.Body.StartsWith(TEXT("🔧 ")))
+                CopyText += (CopyText.IsEmpty() ? TEXT("") : TEXT("\n\n")) + Part.Body;
+        MessageList->AddSlot().AutoHeight().Padding(Card.bUser ? 12 : 0, 0, Card.bUser ? 0 : 12, 10)
+        [
+            SNew(SBorder).BorderImage(Card.bUser ? &UserCardBrush : &CardBrush).Padding(16, 12)
+            [
+                SNew(SVerticalBox)
+                + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 9)
+                [ SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
+                    [ SNew(STextBlock).Text(FText::FromString(Card.Speaker)).Font(Font(8, true)).ColorAndOpacity(Card.bUser ? Gold : Green) ]
+                    + SHorizontalBox::Slot().AutoWidth()
+                    [ SNew(SButton).ButtonStyle(&QuietButtonStyle)
+                        .ToolTipText(FText::FromString(Card.bUser ? TEXT("Copy this message") : TEXT("Copy the complete agent reply for this turn, including all text and code blocks.")))
+                        .OnClicked_Lambda([Message = CopyText]() { FPlatformApplicationMisc::ClipboardCopy(*Message); return FReply::Handled(); })
+                        [ SNew(STextBlock).Text(FText::FromString(Card.bUser ? TEXT("Copy") : TEXT("Copy reply"))).Font(Font(8)).ColorAndOpacity(Muted) ] ] ]
+                + SVerticalBox::Slot().AutoHeight()
+                [ BuildMessageBody(Card.Body) ]
+            ]
+        ];
+    }
+    if (ChatScroll && bFollowLatest) ChatScroll->ScrollToEnd();
+}

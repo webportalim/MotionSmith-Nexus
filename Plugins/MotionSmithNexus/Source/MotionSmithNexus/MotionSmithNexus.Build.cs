@@ -1,0 +1,16 @@
+using UnrealBuildTool;
+
+public class MotionSmithNexus : ModuleRules
+{
+    public MotionSmithNexus(ReadOnlyTargetRules Target) : base(Target)
+    {
+        PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+        PrivateDependencyModuleNames.AddRange(new[]
+        {
+            "Core", "CoreUObject", "Engine", "UnrealEd", "Slate", "SlateCore",
+            "ToolMenus", "HTTP", "Json", "Projects", "ApplicationCore", "InputCore",
+            "AssetRegistry", "LevelSequence", "MovieScene", "MovieSceneTracks", "ContentBrowser", "ContentBrowserData", "LevelSequenceEditor", "Sequencer",
+            "AssetTools", "CinematicCamera", "BlueprintGraph", "Kismet", "KismetCompiler", "MovieSceneTools", "EditorSubsystem", "DeveloperSettings", "Niagara"
+        });
+    }
+}

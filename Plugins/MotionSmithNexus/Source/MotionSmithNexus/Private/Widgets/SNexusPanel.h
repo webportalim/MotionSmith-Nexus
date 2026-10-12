@@ -1,0 +1,141 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Widgets/SCompoundWidget.h"
+#include "Widgets/Input/SComboBox.h"
+#include "Bridge/NexusBridgeClient.h"
+
+class SMultiLineEditableTextBox;
+class SEditableTextBox;
+class SScrollBox;
+class SVerticalBox;
+
+struct FNexusModel
+{
+    FString Id, Label, Description;
+    TArray<TSharedPtr<FString>> Efforts;
+};
+
+struct FNexusProvider
+{
+    FString Id;
+    FString Label;
+    FString Status;
+    FString Transport;
+    FString Version, AccountKind, LastError, LoginHint;
+    bool bInstalled = false;
+    bool bAvailable = false;
+    bool bCanWrite = false;
+    bool bManualModel = false;
+    TArray<TSharedPtr<FNexusModel>> Models;
+};
+
+struct FNexusTurn
+{
+    FString Provider;
+    int32 Cursor = 0;
+    bool bPolling = false;
+    bool bWriting = false;
+};
+
+struct FNexusConversation
+{
+    FString Id, Title, Subtitle;
+};
+
+struct FNexusPendingApproval
+{
+    FString Id;
+    FString Tool;
+    FString FormattedArguments;
+    TArray<TSharedPtr<FJsonValue>> Changes;
+};
+
+class SNexusPanel : public SCompoundWidget
+{
+public:
+    SLATE_BEGIN_ARGS(SNexusPanel) {}
+    SLATE_END_ARGS()
+    void Construct(const FArguments&);
+    virtual ~SNexusPanel() override;
+    void Shutdown();
+
+private:
+    void Refresh();
+    void Append(const FString& Text);
+    void SaveConversation();
+    void BuildVisualStyle();
+    void RebuildAgents();
+    void RebuildTranscript();
+    void RebuildModels();
+    void RebuildConnections();
+    void RebuildApprovals();
+    void PollApprovals();
+    void ApproveCall(const FString& Id);
+    void RejectCall(const FString& Id);
+    void MarkDisconnected(const FString& Error);
+    void LoadHistory();
+    void OpenConversation(TSharedPtr<FNexusConversation> Item);
+    FReply RenameConversation();
+    FReply DeleteConversation();
+    void RefreshDiagnostics();
+    FString BuildToolActivityText() const;
+    TSharedRef<SWidget> BuildMessageBody(const FString& Body);
+    TSharedRef<FJsonObject> CaptureRequestContext() const;
+    void RefreshContextPreview();
+    void InvalidateContextPreview();
+    FReply NewConversation();
+    FReply Send(bool bBroadcast);
+    FReply Cancel();
+    FReply ToggleBridge();
+    FReply CopyConversation();
+    EActiveTimerReturnType Poll(double, float);
+    void OnProviders(bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error);
+    void OnSubmitted(bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error);
+    void OnPolled(const FString& Id, bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error);
+
+    TSharedPtr<FNexusBridgeClient> Bridge;
+    TArray<TSharedPtr<FNexusProvider>> Providers;
+    TSharedPtr<FNexusProvider> Selected;
+    TSharedPtr<SComboBox<TSharedPtr<FNexusProvider>>> ProviderBox;
+    TSharedPtr<SMultiLineEditableTextBox> PromptBox;
+    TSharedPtr<SScrollBox> ChatScroll;
+    TSharedPtr<SVerticalBox> MessageList;
+    TSharedPtr<SVerticalBox> AgentList;
+    TSharedPtr<SVerticalBox> ModelControls;
+    TSharedPtr<SVerticalBox> ConnectionList;
+    TSharedPtr<SVerticalBox> ApprovalContainer;
+    TArray<FNexusPendingApproval> PendingApprovals;
+    bool bApprovalsBusy = false;
+    TArray<TSharedPtr<FNexusConversation>> History;
+    TSharedPtr<SComboBox<TSharedPtr<FNexusConversation>>> HistoryBox;
+    TSharedPtr<SEditableTextBox> TitleBox;
+    TSharedPtr<SEditableTextBox> WorkspaceBox;
+    FString ConversationTitle = TEXT("New conversation");
+    bool bHistoryBusy = false;
+    bool bRefreshing = false;
+    bool bDiagnosticsBusy = false;
+    bool bIncludeErrors = false;
+    TSharedPtr<SMultiLineEditableTextBox> DiagnosticsBox;
+    TSharedPtr<SMultiLineEditableTextBox> ContextPreviewBox;
+    TSharedPtr<FJsonObject> ContextPreview;
+    bool bSubmittingWrites = false;
+    TMap<FString, FString> ModelChoices, EffortChoices;
+    FSlateBrush BackgroundBrush, SurfaceBrush, CardBrush, UserCardBrush, SelectedBrush;
+    FButtonStyle QuietButtonStyle, PrimaryButtonStyle;
+    FEditableTextBoxStyle ComposerStyle, MessageStyle, CodeStyle;
+    int32 DisplayedMessages = 0;
+    bool bBridgeOnline = false;
+    TMap<FString, FNexusTurn> Turns;
+    FString Workspace;
+    FString Conversation;
+    FString Log;
+    FString Status = TEXT("Disconnected");
+    bool bIncludeContext = true;
+    bool bAllowWrites = false;
+    bool bSubmitting = false;
+    bool bTransportErrorShown = false;
+    bool bShutdown = false;
+    FString DetailsPage;
+    FString SubmittedPrompt;
+};

@@ -1,0 +1,463 @@
+"""Shared job, connector and conversation state; provider work runs off the HTTP thread."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import copy
+import json
+import os
+from pathlib import Path
+import threading
+import time
+import uuid
+
+from providers import run_cli, model_catalog, validate_model, connection_details, connection_error
+from editor_channel import EditorToolQueue
+
+TERMINAL = {"completed", "failed", "cancelled"}
+RELAY_TTL = 180
+
+
+def write_json(path, value):
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+class NexusState:
+    def __init__(self, config, state_dir, runner=run_cli):
+        self.providers = {p["id"]: p for p in config["providers"] if p.get("enabled", True)}
+        if any(p["transport"] not in {"codex", "claude", "relay"} for p in self.providers.values()):
+            raise ValueError("Unknown provider transport")
+        self.directory = Path(state_dir)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        self.log_error = ""
+        self.editor_channel = EditorToolQueue()
+        self.editor_was_connected = False
+        self.runner = runner
+        self.pool = ThreadPoolExecutor(max_workers=max(1, min(8, config.get("max_workers", 4))))
+        self.timeout = max(30, min(3600, config.get("job_timeout_seconds", 900)))
+        self.connectors = {}
+        self.connection_cache = {}
+        self.connection_lock = threading.Lock()
+        self.provider_errors = {}
+        self.sessions = {}
+        self.jobs = {}
+        self.conversations = {}
+        history_path = self.directory / "conversations.json"
+        migrate_history = not history_path.exists()
+        if history_path.exists():
+            self.conversations = json.loads(history_path.read_text(encoding="utf-8"))
+        path = self.directory / "sessions.json"
+        if path.exists():
+            self.sessions = json.loads(path.read_text(encoding="utf-8"))
+        path = self.directory / "jobs.json"
+        if path.exists():
+            self.jobs = json.loads(path.read_text(encoding="utf-8"))
+            if migrate_history:
+                for job in sorted(self.jobs.values(), key=lambda j: j["created"]):
+                    record = self._conversation(job["conversation_id"], job["workspace"], job["prompt"], job["created"])
+                    record["providers"] = list(dict.fromkeys(record["providers"] + [job["provider"]]))
+                    record["last_provider"] = job["provider"]
+                    record["transcript"] = (record["transcript"] + "You: " + job["prompt"] + "\n" +
+                        "".join("[" + job["provider"] + "] " + e["text"] + "\n" for e in job["events"]))[-60000:]
+        if migrate_history:
+            panel_path = self.directory / "panel.json"
+            if panel_path.exists():
+                try:
+                    panel = json.loads(panel_path.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError):
+                    panel = {}
+                if isinstance(panel, dict) and isinstance(panel.get("conversation_id"), str) and panel["conversation_id"]:
+                    workspace_candidate = panel.get("workspace", str(self.directory.parent.parent))
+                    if not Path(workspace_candidate).is_dir():
+                        workspace_candidate = str(self.directory.parent.parent)
+                    record = self._conversation(panel["conversation_id"], workspace_candidate, "")
+                    record["transcript"] = str(panel.get("transcript", ""))[-60000:]
+                    if isinstance(panel.get("provider_options"), dict):
+                        record["provider_options"].update(panel["provider_options"])
+                    if record["title"] == "New conversation":
+                        first = next((line[5:] for line in record["transcript"].splitlines() if line.startswith("You: ")), "")
+                        record["title"] = " ".join(first.split())[:80] or "Imported conversation"
+        for job in sorted(self.jobs.values(), key=lambda j: j["created"], reverse=True):
+            record = self.conversations.get(job["conversation_id"])
+            if record:
+                record["provider_options"].setdefault(job["provider"], {"model": job.get("model", ""), "effort": job.get("effort", "")})
+        for job in self.jobs.values():
+            if job["status"] not in TERMINAL:
+                job["status"] = "failed"
+                self._event(job, "error", "Bridge restarted before completion")
+        self._persist()
+        self._log("bridge_started")
+
+    def _log(self, event, job=None):
+        # Lifecycle metadata only: never prompts, answers, context, tokens or raw CLI errors.
+        record = {"time": datetime.now(timezone.utc).isoformat(timespec="seconds"), "event": event}
+        if job:
+            record.update({"job": job["id"], "provider": job["provider"], "status": job["status"]})
+            if job.get("connection_error"):
+                record["reason"] = job["connection_error"]
+        with self.lock:
+            try:
+                path = self.directory / "bridge.log"
+                if path.exists() and path.stat().st_size >= 512 * 1024:
+                    os.replace(path, self.directory / "bridge.previous.log")
+                with path.open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(record, ensure_ascii=True) + "\n")
+                self.log_error = ""
+            except OSError:
+                self.log_error = "Bridge log file is unavailable."
+
+    def log_editor_connected(self, editor_id=""):
+        self.editor_was_connected = True
+        self._log("editor_connected")
+
+    def log_tail(self, limit=50):
+        limit = max(1, min(200, limit))
+        with self.lock:
+            records = []
+            try:
+                with (self.directory / "bridge.log").open("rb") as stream:
+                    stream.seek(0, 2)
+                    stream.seek(max(0, stream.tell() - 128 * 1024))
+                    for line in stream.read().decode("utf-8", errors="replace").splitlines():
+                        try:
+                            record = json.loads(line)
+                            if isinstance(record, dict):
+                                records.append({k: record[k] for k in ("time", "event", "job", "provider", "status", "reason") if k in record})
+                        except ValueError:
+                            continue
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return {"logs": [], "error": "Bridge log file is unavailable."}
+            return {"logs": records[-limit:], "error": self.log_error}
+
+    def _persist(self):
+        write_json(self.directory / "sessions.json", self.sessions)
+        # Bound completed history while retaining active jobs.
+        completed = [j for j in self.jobs.values() if j["status"] in TERMINAL]
+        for job in sorted(completed, key=lambda j: j["created"])[:-200]:
+            del self.jobs[job["id"]]
+        write_json(self.directory / "jobs.json", self.jobs)
+        write_json(self.directory / "conversations.json", self.conversations)
+
+    def _conversation(self, identifier, workspace, prompt, created=None):
+        if identifier not in self.conversations:
+            now = created or time.time()
+            self.conversations[identifier] = {"id": identifier, "title": " ".join(prompt.split())[:80] or "New conversation",
+                "created": now, "updated": now, "workspace": workspace, "providers": [], "provider_options": {}, "transcript": ""}
+        return self.conversations[identifier]
+
+    def list_conversations(self):
+        with self.lock:
+            return [{k: record[k] for k in ("id", "title", "created", "updated", "workspace", "providers")}
+                    for record in sorted(self.conversations.values(), key=lambda c: c["updated"], reverse=True)]
+
+    def get_conversation(self, identifier):
+        self.expire()
+        with self.lock:
+            record = copy.deepcopy(self.conversations[identifier])
+            record["jobs"] = [{"id": j["id"], "provider": j["provider"], "cursor": j["cursor"], "mode": j["mode"]}
+                              for j in self.jobs.values() if j["conversation_id"] == identifier and j["status"] not in TERMINAL]
+            return record
+
+    def rename_conversation(self, identifier, title):
+        if not isinstance(title, str) or not title.strip() or len(title) > 120:
+            raise ValueError("Title must contain 1..120 characters")
+        with self.lock:
+            record = self.conversations[identifier]
+            record["title"] = " ".join(title.split())
+            record["updated"] = time.time()
+            self._persist()
+            return {"title": record["title"]}
+
+    def delete_conversation(self, identifier):
+        with self.lock:
+            if identifier not in self.conversations:
+                raise KeyError(identifier)
+            if any(j["conversation_id"] == identifier and j["status"] not in TERMINAL for j in self.jobs.values()):
+                raise ValueError("Stop the conversation's active jobs before deleting it")
+            del self.conversations[identifier]
+            self.jobs = {k: j for k, j in self.jobs.items() if j["conversation_id"] != identifier}
+            self.sessions = {k: v for k, v in self.sessions.items() if json.loads(k)[0] != identifier}
+            self._persist()
+            return {"deleted": identifier}
+
+    def clear_all_conversations(self):
+        with self.lock:
+            self.conversations.clear()
+            self.jobs = {k: j for k, j in self.jobs.items() if j["status"] not in TERMINAL}
+            self.sessions.clear()
+            self._persist()
+            return {"cleared": True}
+
+    @staticmethod
+    def _session_key(conversation, workspace, provider):
+        return json.dumps([conversation, os.path.normcase(workspace), provider])
+
+    def _event(self, job, kind, text):
+        job["cursor"] += 1
+        job["events"].append({"sequence": job["cursor"], "type": kind, "text": str(text)[:64000]})
+        job["events"] = job["events"][-100:]
+        if kind in {"error", "completed", "cancelled"}:
+            self._log(kind, job)
+        record = self.conversations.get(job["conversation_id"])
+        if record:
+            prefix = "🔧 " + kind + " " if kind in {"tool_call", "tool_result"} else "Error: " if kind == "error" else ""
+            display = prefix + str(text)[:64000]
+            record["transcript"] = (record["transcript"] + "[" + job["provider"] + "] " + display + "\n")[-60000:]
+            record["updated"] = time.time()
+
+    def expire(self):
+        self.editor_channel.expire()
+        is_conn = self.editor_channel.is_connected()
+        if self.editor_was_connected and not is_conn:
+            self.editor_was_connected = False
+            self._log("editor_disconnected")
+        elif is_conn:
+            self.editor_was_connected = True
+        with self.lock:
+            changed = False
+            for job in self.jobs.values():
+                if job["status"] not in TERMINAL and time.time() >= job["deadline"]:
+                    job["status"] = "failed"
+                    job["connection_error"] = "Provider timed out. Retry or reduce reasoning effort."
+                    self.provider_errors[job["provider"]] = job["connection_error"]
+                    self._event(job, "error", "Job timed out")
+                    changed = True
+            if changed:
+                self._persist()
+
+    def descriptors(self, refresh=False):
+        self.expire()
+        with self.lock:
+            paired = {p for (p, _), t in self.connectors.items() if time.time() - t < RELAY_TTL}
+            errors = dict(self.provider_errors)
+        result = []
+        for provider in self.providers.values():
+            relay = provider["transport"] == "relay"
+            if relay:
+                connected = provider["id"] in paired
+                details = {"available": connected, "installed": False, "version": "",
+                           "account_kind": "relay", "login_hint": "Pair the browser extension or external connector.",
+                           "last_error": "" if connected else "No live connector heartbeat. Pair or reconnect, then refresh.",
+                           "status": "Connector paired" if connected else "Connector offline"}
+            else:
+                # Never hold the job lock while starting or waiting for a CLI probe.
+                with self.connection_lock:
+                    cached = self.connection_cache.get(provider["id"])
+                    if refresh or not cached or time.monotonic() - cached[0] > 30:
+                        details = connection_details(provider, str(self.directory))
+                        self.connection_cache[provider["id"]] = (time.monotonic(), details)
+                    else:
+                        details = cached[1]
+                details = dict(details)
+            if not details["last_error"]:
+                details["last_error"] = errors.get(provider["id"], "")
+            result.append({"id": provider["id"], "label": provider.get("label", provider["id"]),
+                           "transport": provider["transport"], "can_write": provider["transport"] in {"codex", "claude"},
+                           "models": model_catalog(provider, refresh=refresh), "manual_model": relay, **details})
+        return result
+
+    def submit(self, request):
+        identifiers = request.get("providers")
+        prompt = request.get("prompt")
+        mode = request.get("mode", "read-only")
+        conversation = request.get("conversation_id", "")
+        if not isinstance(identifiers, list) or not identifiers or not all(isinstance(p, str) for p in identifiers):
+            raise ValueError("providers must be a nonempty array of IDs")
+        identifiers = list(dict.fromkeys(identifiers))
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 32000:
+            raise ValueError("prompt must contain 1..32000 characters")
+        if mode not in {"read-only", "workspace-write"}:
+            raise ValueError("Unsupported mode")
+        if not isinstance(conversation, str) or not conversation or len(conversation) > 128:
+            raise ValueError("conversation_id required")
+        workspace_input = request.get("workspace", "")
+        if not isinstance(workspace_input, str) or not workspace_input.strip():
+            raise ValueError("workspace required")
+        try:
+            workspace_path = Path(workspace_input).resolve(strict=True)
+            if not workspace_path.is_dir():
+                raise ValueError("workspace must be a directory")
+            workspace = str(workspace_path)
+        except OSError:
+            raise ValueError("workspace must be an existing directory")
+        context = request.get("context", {})
+        if not isinstance(context, dict) or len(json.dumps(context)) > 64000:
+            raise ValueError("Invalid context")
+        self.expire()
+        with self.lock:
+            active = [j for j in self.jobs.values() if j["status"] not in TERMINAL]
+            selections = request.get("provider_options", {})
+            if not isinstance(selections, dict):
+                raise ValueError("Invalid provider options")
+            validated = {}
+            if len(active) + len(identifiers) > 32:
+                raise ValueError("Too many active jobs")
+            for identifier in identifiers:
+                if identifier not in self.providers:
+                    raise ValueError("Unknown provider: " + identifier)
+                validated[identifier] = validate_model(self.providers[identifier], selections.get(identifier, {}))
+                if mode == "workspace-write" and self.providers[identifier]["transport"] not in {"codex", "claude"}:
+                    raise ValueError("Only native providers support workspace-write")
+                key = self._session_key(conversation, workspace, identifier)
+                if any(j["session_key"] == key for j in active):
+                    raise ValueError("Conversation already has a running turn for " + identifier)
+            if mode == "workspace-write":
+                if len(identifiers) != 1:
+                    raise ValueError("Only one writer is allowed")
+                for job in active:
+                    if job["mode"] == "workspace-write":
+                        a, b = Path(workspace), Path(job["workspace"])
+                        if a == b or a in b.parents or b in a.parents:
+                            raise ValueError("An overlapping workspace already has a writer")
+            record = self._conversation(conversation, workspace, prompt)
+            if not Path(record["workspace"]).is_dir():
+                record["workspace"] = workspace
+            elif os.path.normcase(os.path.normpath(record["workspace"])) != os.path.normcase(os.path.normpath(workspace)):
+                raise ValueError("Conversation belongs to a different workspace; start a new conversation")
+            if record["title"] == "New conversation":
+                record["title"] = " ".join(prompt.split())[:80]
+            record["transcript"] = (record["transcript"] + "You: " + prompt.strip() + "\n")[-60000:]
+            record["updated"] = time.time()
+            record["providers"] = list(dict.fromkeys(record["providers"] + identifiers))
+            record["last_provider"] = identifiers[0]
+            record["provider_options"].update(validated)
+            jobs = []
+            for identifier in identifiers:
+                job = {
+                    "id": str(uuid.uuid4()), "provider": identifier, "conversation_id": conversation,
+                    "session_key": self._session_key(conversation, workspace, identifier),
+                    "workspace": workspace, "mode": mode, "prompt": prompt.strip(), "context": context,
+                    "status": "queued", "created": time.time(), "deadline": time.time() + self.timeout,
+                    "events": [], "cursor": 0, "client_id": "", "state_dir": str(self.directory),
+                    **validated[identifier],
+                }
+                self.jobs[job["id"]] = job
+                self._log("job_queued", job)
+                jobs.append(job)
+            self._persist()
+            for job in jobs:
+                if self.providers[job["provider"]]["transport"] != "relay":
+                    self.pool.submit(self._run, job["id"])
+            return [{"id": j["id"], "provider": j["provider"]} for j in jobs]
+
+    def _run(self, identifier):
+        with self.lock:
+            job = self.jobs[identifier]
+            if job["status"] in TERMINAL:
+                return
+            job["status"] = "running"
+            self._log("job_running", job)
+            session_id = self.sessions.get(job["session_key"], "")
+            job["state_dir"] = str(self.directory)
+            catalog = self.editor_channel.catalog()
+            if catalog.get("connected"):
+                job["editor_connected"] = True
+                job["editor_tools"] = [t["name"] for t in catalog.get("tools", []) if t.get("class") == "read" or (job["mode"] == "workspace-write" and t.get("class") == "write")]
+            self._persist()
+
+        def cancelled():
+            with self.lock:
+                return job["status"] in TERMINAL
+
+        def emit(kind, text):
+            with self.lock:
+                if job["status"] not in TERMINAL:
+                    self._event(job, kind, text)
+                    self._persist()
+
+        try:
+            session = self.runner(self.providers[job["provider"]], copy.deepcopy(job), session_id, emit, cancelled)
+            with self.lock:
+                if job["status"] not in TERMINAL:
+                    job["status"] = "completed"
+                    self.provider_errors.pop(job["provider"], None)
+                    if session:
+                        self.sessions[job["session_key"]] = session
+                    self._event(job, "completed", "Turn completed")
+                    self._persist()
+        except Exception as error:
+            with self.lock:
+                if job["status"] not in TERMINAL:
+                    job["status"] = "failed"
+                    job["connection_error"] = connection_error(error)
+                    self.provider_errors[job["provider"]] = job["connection_error"]
+                    self._event(job, "error", str(error))
+                    self._persist()
+
+    def get_job(self, identifier, after=0):
+        self.expire()
+        with self.lock:
+            job = self.jobs[identifier]
+            return {"id": identifier, "provider": job["provider"], "status": job["status"],
+                    "mode": job["mode"],
+                    "connection_error": job.get("connection_error", ""),
+                    "cursor": job["cursor"], "events": copy.deepcopy([e for e in job["events"] if e["sequence"] > after])}
+
+    def cancel(self, identifier):
+        with self.lock:
+            job = self.jobs[identifier]
+            if job["status"] not in TERMINAL:
+                job["status"] = "cancelled"
+                self._event(job, "cancelled", "Turn cancelled")
+                self._persist()
+            return {"status": job["status"]}
+
+    def heartbeat(self, provider, client):
+        with self.lock:
+            if provider not in self.providers or self.providers[provider]["transport"] != "relay":
+                raise ValueError("Provider is not a relay")
+            if not isinstance(client, str) or not client or len(client) > 128:
+                raise ValueError("client_id required")
+            self.connectors[(provider, client)] = time.time()
+            return {"connected": True}
+
+    def claim(self, provider, client):
+        self.heartbeat(provider, client)
+        self.expire()
+        with self.lock:
+            for job in self.jobs.values():
+                if job["provider"] == provider and job["status"] == "running" and job["client_id"] == client:
+                    return copy.deepcopy(job)
+            # Serialize relay requests: one active turn per connected provider.
+            if any(j["provider"] == provider and j["status"] == "running" for j in self.jobs.values()):
+                return None
+            for job in self.jobs.values():
+                if job["provider"] == provider and job["status"] == "queued":
+                    job["status"] = "running"
+                    self._log("relay_claimed", job)
+                    job["client_id"] = client
+                    self._persist()
+                    return copy.deepcopy(job)
+            return None
+
+    def reply(self, identifier, client, text, error=""):
+        self.expire()
+        if not isinstance(text, str) or len(text) > 64000 or not isinstance(error, str) or len(error) > 4000:
+            raise ValueError("Invalid reply")
+        if not text.strip() and not error:
+            raise ValueError("Reply is empty")
+        with self.lock:
+            job = self.jobs[identifier]
+            if self.providers[job["provider"]]["transport"] != "relay" or job["status"] != "running" or job["client_id"] != client:
+                raise ValueError("Reply does not match a live claimed job")
+            job["status"] = "failed" if error else "completed"
+            if error:
+                job["connection_error"] = connection_error(error)
+                self.provider_errors[job["provider"]] = job["connection_error"]
+            else:
+                self.provider_errors.pop(job["provider"], None)
+            self._event(job, "error" if error else "message", error or text)
+            self._event(job, job["status"], "Relay turn finished")
+            self._persist()
+            return {"status": job["status"]}
+
+    def close(self):
+        with self.lock:
+            for identifier in list(self.jobs):
+                self.cancel(identifier)
+        self.pool.shutdown(wait=True, cancel_futures=True)

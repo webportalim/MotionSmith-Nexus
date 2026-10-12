@@ -1,0 +1,1160 @@
+"""Focused transport and orchestration tests. No LLM calls or user-account access."""
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+import sys
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from connector import NexusRelayClient
+from editor_channel import EditorToolQueue
+from mcp_server import NexusMCPServer
+from providers import account_environment, build_command, decode_event, run_cli, verify_account, connection_details, connection_error, codex_model_catalog, locate_executable
+from server import NexusServer, StateDirectoryLock
+from state import NexusState
+
+CONFIG = {
+    "providers": [
+        {"id": "codex", "transport": "codex"},
+        {"id": "claude", "transport": "claude"},
+        {"id": "browser.custom", "transport": "relay"},
+    ],
+    "max_workers": 2,
+}
+
+
+class BridgeTests(unittest.TestCase):
+    def setUp(self):
+        catalog_probe = patch("providers.codex_model_catalog", return_value=[])
+        catalog_probe.start()
+        self.addCleanup(catalog_probe.stop)
+        test_root = Path(__file__).resolve().parents[1] / "Saved/BridgeTests"
+        test_root.mkdir(parents=True, exist_ok=True)
+        self.directory = tempfile.TemporaryDirectory(dir=test_root)
+        self.release = threading.Event()
+        self.started = threading.Event()
+        self.calls = []
+
+        def runner(provider, job, session, emit, cancelled):
+            self.calls.append((provider["id"], session))
+            self.started.set()
+            while not self.release.wait(0.01):
+                if cancelled():
+                    return ""
+            emit("message", provider["id"] + " response")
+            return "session-" + provider["id"]
+
+        self.state = NexusState(CONFIG, self.directory.name, runner=runner)
+
+    def test_models_come_from_selected_cli_and_preserve_reasoning_levels(self):
+        catalog = {"models": [
+            {"slug": "gpt-6.1-sol", "display_name": "GPT-6.1 Sol", "visibility": "list",
+             "supported_reasoning_levels": [{"effort": "high"}, {"effort": "max"}]},
+            {"slug": "internal-review", "visibility": "hide"},
+        ]}
+        with patch.dict("providers._model_catalog_cache", {}, clear=True), \
+             patch("providers.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(catalog))) as probe:
+            models = codex_model_catalog("selected-codex.exe")
+            self.assertEqual(models[0]["id"], "gpt-6.1-sol")
+            self.assertEqual(models[0]["efforts"], ["high", "max"])
+            self.assertEqual(len(models), 1)
+            self.assertEqual(probe.call_args.args[0], ["selected-codex.exe", "debug", "models"])
+            self.assertEqual(codex_model_catalog("selected-codex.exe"), models)
+            self.assertEqual(probe.call_count, 1)
+            codex_model_catalog("selected-codex.exe", refresh=True)
+            self.assertEqual(probe.call_count, 2)
+
+    def test_codex_discovery_without_desktop_app_path(self):
+        root = Path(self.directory.name) / "OpenAI/Codex/bin"
+        older = root / "old/codex.exe"
+        newer = root / "new/codex.exe"
+        for binary in (older, newer):
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"test executable placeholder")
+        os.utime(older, (100, 100))
+        os.utime(newer, (200, 200))
+        with patch.dict(os.environ, {"LOCALAPPDATA": self.directory.name}), \
+             patch("providers.shutil.which", return_value=None):
+            self.assertEqual(locate_executable({"transport": "codex"}), str(newer))
+            self.assertEqual(locate_executable({"transport": "codex", "executable": str(older)}), str(older.resolve()))
+
+    def test_models_fall_back_to_same_cli_when_refresh_fails(self):
+        catalog = [{"slug": "local-model", "visibility": "list"}]
+        with patch.dict("providers._model_catalog_cache", {}, clear=True), \
+             patch("providers.subprocess.run", side_effect=[
+                 subprocess.TimeoutExpired("models", 5),
+                 SimpleNamespace(returncode=0, stdout=json.dumps(catalog)),
+             ]) as probe:
+            self.assertEqual(codex_model_catalog("older-cli.exe")[0]["id"], "local-model")
+            self.assertEqual(probe.call_args.args[0], ["older-cli.exe", "debug", "models", "--bundled"])
+
+    def tearDown(self):
+        self.release.set()
+        self.state.close()
+        self.directory.cleanup()
+
+    def request(self, providers, conversation="chat", mode="read-only", workspace=None):
+        return {"providers": providers, "conversation_id": conversation, "mode": mode,
+                "prompt": "Analyze", "workspace": workspace or self.directory.name}
+
+    def wait_terminal(self, identifier):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            result = self.state.get_job(identifier)
+            if result["status"] in {"completed", "failed", "cancelled"}:
+                return result
+            time.sleep(0.01)
+        self.fail("Job did not finish")
+
+    def test_parallel_provider_sessions_persist_and_resume(self):
+        self.release.set()
+        jobs = self.state.submit(self.request(["codex", "claude"]))
+        for job in jobs:
+            self.assertEqual(self.wait_terminal(job["id"])["status"], "completed")
+        following = self.state.submit(self.request(["codex"]))[0]
+        self.wait_terminal(following["id"])
+        self.assertIn(("codex", "session-codex"), self.calls)
+        saved = json.loads((Path(self.directory.name) / "sessions.json").read_text())
+        self.assertEqual(set(saved.values()), {"session-codex", "session-claude"})
+        restored = NexusState(CONFIG, self.directory.name, runner=lambda *args: "")
+        self.assertEqual(restored.sessions, saved)
+        restored.close()
+
+    def test_model_options_are_validated_atomically_and_relay_receives_them(self):
+        request = self.request(["claude", "browser.custom"])
+        request["provider_options"] = {"claude": {"model": "haiku", "effort": "max"}}
+        with self.assertRaises(ValueError):
+            self.state.submit(request)
+        self.assertFalse(self.state.jobs)
+        request["provider_options"] = {
+            "claude": {"model": "opus", "effort": "high"},
+            "browser.custom": {"model": "Example model", "effort": "medium"},
+        }
+        jobs = self.state.submit(request)
+        native = self.state.jobs[jobs[0]["id"]]
+        args = build_command({"transport": "claude"}, "claude.exe", native, "saved-session")
+        self.assertEqual(args[args.index("--model") + 1], "opus")
+        self.assertEqual(args[args.index("--effort") + 1], "high")
+        self.assertEqual(args[args.index("--resume") + 1], "saved-session")
+        self.state.heartbeat("browser.custom", "client")
+        relay = self.state.claim("browser.custom", "client")
+        self.assertEqual((relay["model"], relay["effort"]), ("Example model", "medium"))
+
+    def test_codex_catalog_limits_effort_and_preserves_resume_options(self):
+        self.state.providers["codex"]["models"] = [{"id": "test-model", "label": "Test", "efforts": ["low", "high"]}]
+        request = self.request(["codex"])
+        request["provider_options"] = {"codex": {"model": "test-model", "effort": "ultra"}}
+        with self.assertRaises(ValueError):
+            self.state.submit(request)
+        request["provider_options"]["codex"]["effort"] = "high"
+        job = self.state.jobs[self.state.submit(request)[0]["id"]]
+        args = build_command(self.state.providers["codex"], "codex.exe", job, "thread")
+        self.assertIn('model_reasoning_effort="high"', args)
+        self.assertEqual(args[args.index("--model") + 1], "test-model")
+        self.assertEqual(args[args.index("resume") + 1], "thread")
+
+    def test_overlapping_writers_and_duplicate_turns_are_rejected(self):
+        writing = self.state.submit(self.request(["codex"], mode="workspace-write"))[0]["id"]
+        self.assertEqual(self.state.get_job(writing)["mode"], "workspace-write")
+        self.assertEqual(self.state.get_conversation("chat")["jobs"][0]["mode"], "workspace-write")
+        child = Path(self.directory.name) / "child"
+        child.mkdir()
+        with self.assertRaises(ValueError):
+            self.state.submit(self.request(["codex"], "second", "workspace-write", str(child)))
+        with self.assertRaises(ValueError):
+            self.state.submit(self.request(["codex"]))
+        with self.assertRaises(ValueError):
+            self.state.submit(self.request(["claude"], mode="workspace-write"))
+
+    def test_relay_claim_reply_cursor_cancel_and_wrong_client(self):
+        identifier = self.state.submit(self.request(["browser.custom"]))[0]["id"]
+        job = self.state.claim("browser.custom", "browser-1")
+        self.assertEqual(job["id"], identifier)
+        with self.assertRaises(ValueError):
+            self.state.reply(identifier, "other-browser", "wrong")
+        self.state.reply(identifier, "browser-1", "selected reply")
+        result = self.state.get_job(identifier)
+        self.assertEqual(result["events"][0]["text"], "selected reply")
+        self.assertEqual(self.state.get_job(identifier, result["cursor"])["events"], [])
+        with self.assertRaises(ValueError):
+            self.state.reply(identifier, "browser-1", "duplicate")
+        second = self.state.submit(self.request(["browser.custom"]))[0]["id"]
+        self.state.claim("browser.custom", "browser-1")
+        self.state.cancel(second)
+        with self.assertRaises(ValueError):
+            self.state.reply(second, "browser-1", "late")
+
+    def test_timeout_and_restart_never_report_success(self):
+        identifier = self.state.submit(self.request(["browser.custom"]))[0]["id"]
+        self.state.jobs[identifier]["deadline"] = 0
+        self.assertEqual(self.state.get_job(identifier)["status"], "failed")
+        next_id = self.state.submit(self.request(["browser.custom"], "new-chat"))[0]["id"]
+        restarted = NexusState(CONFIG, self.directory.name, runner=lambda *args: "")
+        self.assertEqual(restarted.get_job(next_id)["status"], "failed")
+        restarted.close()
+
+    def test_provider_authentication_and_completion_contract(self):
+        env = account_environment({"PATH": "keep", "OPENAI_API_KEY": "secret", "ANTHROPIC_AUTH_TOKEN": "secret",
+                                   "CLAUDE_CODE_USE_BEDROCK": "1", "CODEX_API_KEY": "secret"})
+        self.assertEqual(env, {"PATH": "keep"})
+        job = {"mode": "read-only"}
+        codex = build_command({"transport": "codex"}, "codex.exe", job, "thread")
+        self.assertIn('forced_login_method="chatgpt"', codex)
+        self.assertEqual(codex[codex.index("resume") + 1], "thread")
+        self.assertEqual(codex[-1], "-")
+        claude = build_command({"transport": "claude"}, "claude.exe", job, "")
+        self.assertIn("Read,Glob,Grep", claude)
+        self.assertNotIn("Bash", claude)
+        self.assertEqual(decode_event("codex", {"type": "turn.completed"}), {"complete": True})
+        self.assertIn("error", decode_event("claude", {"type": "result", "subtype": "error_during_execution"}))
+        self.assertTrue(decode_event("claude", {"type": "result", "subtype": "success", "result": "ok"})["complete"])
+
+    def test_http_pairing_host_and_origin_checks(self):
+        token = "t" * 43
+        authorization = "Bearer " + token
+        server = NexusServer(("127.0.0.1", 0), self.state, token)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def fetch(headers, route="/v1/health"):
+                connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+                connection.request("GET", route, headers=headers)
+                response = connection.getresponse()
+                result = response.status
+                response.read()
+                connection.close()
+                return result
+
+            self.assertEqual(fetch({}), 401)
+            self.assertEqual(fetch({}, "/v1/logs"), 401)
+            self.assertEqual(fetch({"Authorization": authorization}, "/v1/logs?limit=bad"), 400)
+            self.assertEqual(fetch({"Authorization": authorization, "Host": "evil.example"}), 403)
+            self.assertEqual(fetch({"Authorization": authorization, "Origin": "https://evil.example"}), 403)
+            self.assertEqual(fetch({"Authorization": authorization}), 200)
+            self.assertEqual(fetch({"Authorization": authorization, "Origin": "chrome-extension://test"}), 200)
+
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+            conn.request("GET", "/v1/health", headers={"Authorization": authorization})
+            res = conn.getresponse()
+            health_body = json.loads(res.read())
+            conn.close()
+            self.assertEqual(health_body["protocol_version"], 1)
+            self.assertEqual(health_body["name"], "MotionSmith Nexus")
+            self.assertGreater(health_body["start_time"], 0.0)
+
+            pairing = {"protocol_version": 1, "url": "http://127.0.0.1:" + str(server.server_port), "token": token}
+            (Path(self.directory.name) / "bridge.json").write_text(json.dumps(pairing), encoding="utf-8")
+            client = NexusRelayClient(self.directory.name, "browser.custom")
+            self.assertTrue(client.heartbeat()["connected"])
+            identifier = self.state.submit(self.request(["browser.custom"]))[0]["id"]
+            self.assertEqual(client.claim()["id"], identifier)
+            self.assertEqual(client.reply(identifier, "HTTP round trip")["status"], "completed")
+            self.assertEqual(self.state.get_job(identifier)["events"][0]["text"], "HTTP round trip")
+            self.assertEqual(NexusRelayClient(self.directory.name, "browser.custom").client_id, client.client_id)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_api_logins_are_rejected_before_inference(self):
+        api_status = SimpleNamespace(returncode=0, stdout="", stderr="Logged in using an API key")
+        with patch("providers.subprocess.run", return_value=api_status):
+            with self.assertRaises(RuntimeError):
+                verify_account("codex", "unused.exe", {}, self.directory.name)
+        console_status = SimpleNamespace(returncode=0, stdout='{"loggedIn":true,"authMethod":"console"}', stderr="")
+        with patch("providers.subprocess.run", return_value=console_status):
+            with self.assertRaises(RuntimeError):
+                verify_account("claude", "unused.exe", {}, self.directory.name)
+
+    def test_connection_probe_redacts_identity_and_rejects_api_accounts(self):
+        version = SimpleNamespace(returncode=0, stdout="2.1.79 (Claude Code)", stderr="")
+        account = SimpleNamespace(returncode=0, stdout=json.dumps({"loggedIn": True, "authMethod": "claude.ai",
+                                  "email": "private@example.test", "token": "SECRET"}), stderr="")
+        with patch("providers.locate_executable", return_value="claude.exe"), \
+             patch("providers.subprocess.run", side_effect=[version, account]):
+            details = connection_details({"transport": "claude"}, self.directory.name)
+        self.assertTrue(details["available"])
+        self.assertEqual(details["version"], "2.1.79")
+        self.assertEqual(details["account_kind"], "claude.ai")
+        self.assertNotIn("private@", json.dumps(details))
+        self.assertNotIn("SECRET", json.dumps(details))
+        account.stdout = '{"loggedIn":true,"authMethod":"console"}'
+        with patch("providers.locate_executable", return_value="claude.exe"), \
+             patch("providers.subprocess.run", side_effect=[version, account]):
+            details = connection_details({"transport": "claude"}, self.directory.name)
+        self.assertFalse(details["available"])
+        self.assertEqual(details["account_kind"], "api")
+        with patch("providers.locate_executable", return_value="codex.exe"), \
+             patch("providers.subprocess.run", side_effect=[version, subprocess.TimeoutExpired("login", 3)]):
+            details = connection_details({"transport": "codex"}, self.directory.name)
+        self.assertFalse(details["available"])
+        self.assertIn("timed out", details["last_error"])
+
+    def test_connection_cache_refresh_and_job_lock_remains_free(self):
+        def probe(provider, workspace):
+            # A separate thread must be able to use the job lock during a slow probe.
+            acquired = threading.Event()
+            def take_lock():
+                with self.state.lock:
+                    acquired.set()
+            thread = threading.Thread(target=take_lock)
+            thread.start()
+            self.assertTrue(acquired.wait(1))
+            thread.join()
+            return {"installed": True, "available": True, "version": "1.0.0", "account_kind": "chatgpt",
+                    "last_error": "", "status": "Account ready", "login_hint": "codex login"}
+        with patch("state.connection_details", side_effect=probe) as mocked:
+            self.state.descriptors()
+            self.state.descriptors()
+            self.assertEqual(mocked.call_count, 2)
+            self.state.descriptors(refresh=True)
+            self.assertEqual(mocked.call_count, 4)
+        self.assertIn("usage limit", connection_error("rate_limit_exceeded 429"))
+        self.assertIn("timed out", connection_error("timeout"))
+
+    def test_failed_job_updates_connection_error_and_success_clears_it(self):
+        def fail(*args):
+            raise RuntimeError("usage_limit_reached")
+        self.state.runner = fail
+        failed = self.state.submit(self.request(["claude"]))[0]["id"]
+        self.assertEqual(self.wait_terminal(failed)["status"], "failed")
+        self.assertIn("usage limit", self.state.get_job(failed)["connection_error"])
+        ready = {"installed": True, "available": True, "version": "1.0.0", "account_kind": "claude.ai",
+                 "last_error": "", "status": "Account ready", "login_hint": "claude auth login"}
+        with patch("state.connection_details", return_value=ready):
+            descriptor = next(d for d in self.state.descriptors() if d["id"] == "claude")
+            self.assertIn("usage limit", descriptor["last_error"])
+            self.state.runner = lambda *args: "session"
+            succeeding = self.state.submit(self.request(["claude"]))[0]["id"]
+            self.assertEqual(self.wait_terminal(succeeding)["status"], "completed")
+            descriptor = next(d for d in self.state.descriptors() if d["id"] == "claude")
+            self.assertEqual(descriptor["last_error"], "")
+
+    def test_history_persists_rename_resume_and_scoped_delete(self):
+        self.release.set()
+        first = self.state.submit(self.request(["codex"]))[0]["id"]
+        self.wait_terminal(first)
+        other = self.state.submit(self.request(["claude"], conversation="other"))[0]["id"]
+        self.wait_terminal(other)
+        self.state.rename_conversation("chat", "Önceki sohbet")
+        self.assertIn("codex response", self.state.get_conversation("chat")["transcript"])
+        sessions = []
+        def resume(provider, job, session, emit, cancelled):
+            sessions.append(session)
+            emit("message", "continued")
+            return session
+        restored = NexusState(CONFIG, self.directory.name, runner=resume)
+        try:
+            self.assertEqual(restored.get_conversation("chat")["title"], "Önceki sohbet")
+            continued = restored.submit(self.request(["codex"]))[0]["id"]
+            deadline = time.monotonic() + 2
+            while restored.get_job(continued)["status"] not in {"completed", "failed"} and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(restored.get_job(continued)["status"], "completed")
+            self.assertEqual(sessions, ["session-codex"])
+            restored.delete_conversation("chat")
+            self.assertEqual([c["id"] for c in restored.list_conversations()], ["other"])
+            self.assertEqual(set(restored.sessions.values()), {"session-claude"})
+            self.assertTrue(all(j["conversation_id"] != "chat" for j in restored.jobs.values()))
+            active = restored.submit(self.request(["browser.custom"], conversation="active"))[0]["id"]
+            with self.assertRaisesRegex(ValueError, "active jobs"):
+                restored.delete_conversation("active")
+            self.assertEqual(restored.get_conversation("active")["jobs"][0]["id"], active)
+        finally:
+            restored.close()
+
+    def test_legacy_panel_import_preserves_text_and_does_not_resurrect_deleted_history(self):
+        directory = Path(self.directory.name) / "legacy"
+        directory.mkdir()
+        transcript = "You: İlk soru\n[codex] Yanıt\n"
+        (directory / "panel.json").write_text(json.dumps({"conversation_id": "legacy", "workspace": self.directory.name,
+            "transcript": transcript, "provider_options": {"codex": {"model": "", "effort": ""}}}), encoding="utf-8")
+        key = NexusState._session_key("legacy", self.directory.name, "codex")
+        (directory / "sessions.json").write_text(json.dumps({key: "old-session"}), encoding="utf-8")
+        migrated = NexusState(CONFIG, directory, runner=lambda *args: "")
+        self.assertEqual(migrated.get_conversation("legacy")["transcript"], transcript)
+        self.assertEqual(migrated.get_conversation("legacy")["title"], "İlk soru")
+        self.assertEqual(migrated.sessions[key], "old-session")
+        migrated.delete_conversation("legacy")
+        migrated.close()
+        restored = NexusState(CONFIG, directory, runner=lambda *args: "")
+        self.assertEqual(restored.list_conversations(), [])
+        restored.close()
+
+    def test_bridge_log_tail_is_bounded_and_excludes_job_content(self):
+        request = self.request(["browser.custom"])
+        request["prompt"] = "SENSITIVE_PROMPT"
+        request["context"] = {"secret": "SENSITIVE_CONTEXT"}
+        identifier = self.state.submit(request)[0]["id"]
+        self.state.heartbeat("browser.custom", "client")
+        self.state.claim("browser.custom", "client")
+        self.state.reply(identifier, "client", "SENSITIVE_ANSWER", error="SENSITIVE_ERROR")
+        raw = (Path(self.directory.name) / "bridge.log").read_text(encoding="utf-8")
+        self.assertNotIn("SENSITIVE_", raw)
+        records = self.state.log_tail(2)["logs"]
+        self.assertEqual(len(records), 2)
+        self.assertTrue(all(r["job"] == identifier for r in records))
+        self.assertEqual(len(self.state.log_tail(0)["logs"]), 1)
+        path = Path(self.directory.name) / "bridge.log"
+        path.write_bytes(b" " * (512 * 1024))
+        self.state._log("rotation_check")
+        self.assertTrue((Path(self.directory.name) / "bridge.previous.log").exists())
+        self.assertEqual(self.state.log_tail()["logs"][0]["event"], "rotation_check")
+
+    def test_workspace_validation_and_obsolete_workspace_self_healing(self):
+        missing_dir = str(Path(self.directory.name) / "non_existent_subdir")
+        bad_request = self.request(["browser.custom"], workspace=missing_dir)
+        with self.assertRaisesRegex(ValueError, "workspace must be an existing directory"):
+            self.state.submit(bad_request)
+
+        # Create a conversation with an obsolete workspace path
+        convo_id = "obsolete_convo"
+        self.state.conversations[convo_id] = {
+            "id": convo_id, "title": "Old", "created": time.time(), "updated": time.time(),
+            "workspace": missing_dir, "providers": [], "provider_options": {}, "transcript": ""
+        }
+        valid_request = self.request(["browser.custom"], conversation=convo_id, workspace=self.directory.name)
+        jobs = self.state.submit(valid_request)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(self.state.conversations[convo_id]["workspace"], str(Path(self.directory.name).resolve()))
+
+    def test_editor_connection_logging(self):
+        self.state.editor_channel.register("editor-test", {"tools": []}, [])
+        self.state.log_editor_connected("editor-test")
+        self.state.editor_channel.editor["seen"] = 0  # force expiry
+        self.state.expire()
+        tail = [r["event"] for r in self.state.log_tail(10)["logs"]]
+        self.assertIn("editor_connected", tail)
+        self.assertIn("editor_disconnected", tail)
+
+    def test_editor_tool_channel_authenticated_http_round_trip_and_retries(self):
+        token = "e" * 43
+        server = NexusServer(("127.0.0.1", 0), self.state, token)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        catalog = {"tools": [{"name": name, "class": risk, "description": name, "input_schema": {"type": "object"}}
+                             for name, risk in [("get_selection", "read"), ("spawn_actor", "write"), ("delete_asset", "destructive")]]}
+        def request(route, body=None, authorized=True):
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+            headers = {"Content-Type": "application/json"}
+            if authorized:
+                headers["Authorization"] = "Bearer " + token
+            connection.request("POST" if body is not None else "GET", route,
+                               body=json.dumps(body) if body is not None else None, headers=headers)
+            response = connection.getresponse()
+            result = (response.status, json.loads(response.read()))
+            connection.close()
+            return result
+        try:
+            self.assertEqual(request("/v1/editor/catalog", {"editor_id": "editor", "catalog": catalog}, False)[0], 401)
+            self.assertEqual(request("/v1/editor/catalog", {"editor_id": "editor", "catalog": catalog})[0], 200)
+            self.assertEqual(request("/v1/editor/catalog")[1]["tools"], catalog["tools"])
+            for tool in ("delete_asset", "unknown"):
+                self.assertEqual(request("/v1/editor/calls", {"tool": tool, "arguments": {}})[0], 400)
+            spawn_call = request("/v1/editor/calls", {"tool": "spawn_actor", "arguments": {}})
+            self.assertEqual(spawn_call[0], 200)
+            self.assertEqual(spawn_call[1]["status"], "waiting_approval")
+            queued = request("/v1/editor/calls", {"tool": "get_selection", "arguments": {}})
+            self.assertEqual(queued[0], 200)
+            identifier = queued[1]["id"]
+            self.assertEqual(request("/v1/editor/calls/" + identifier, authorized=False)[0], 401)
+            self.assertEqual(request("/v1/editor/poll", {"editor_id": "wrong"})[0], 400)
+            self.assertEqual(request("/v1/editor/poll", {"editor_id": "editor"}, False)[0], 401)
+            claimed = request("/v1/editor/poll", {"editor_id": "editor"})[1]["call"]
+            self.assertEqual(request("/v1/editor/poll", {"editor_id": "editor"})[1]["call"], claimed)
+            result = {"success": True, "data": {"actors": []}, "summary": "No selection"}
+            reply = {"editor_id": "editor", "id": identifier, "lease": claimed["lease"], "result": result}
+            self.assertEqual(request("/v1/editor/reply", reply, False)[0], 401)
+            self.assertEqual(request("/v1/editor/reply", {**reply, "lease": "wrong"})[0], 400)
+            self.assertEqual(request("/v1/editor/reply", {**reply, "editor_id": "wrong"})[0], 400)
+            self.assertEqual(request("/v1/editor/reply", reply)[0], 200)
+            self.assertEqual(request("/v1/editor/reply", reply)[0], 200)
+            self.assertEqual(request("/v1/editor/reply", {**reply, "result": {"success": False}})[0], 400)
+            returned = request("/v1/editor/calls/" + identifier)[1]
+            self.assertEqual(returned["status"], "completed")
+            self.assertEqual(returned["result"], result)
+            self.assertIsNone(request("/v1/editor/poll", {"editor_id": "editor"})[1]["call"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_editor_tool_disconnect_timeout_capacity_and_catalog_changes(self):
+        now = [0]
+        queue = EditorToolQueue(clock=lambda: now[0])
+        catalog = {"tools": [{"name": "get_selection", "class": "read", "input_schema": {}}]}
+        queue.register("first", catalog)
+        identifier = queue.submit("get_selection", {})["id"]
+        claimed = queue.poll("first")["call"]
+        with self.assertRaises(ValueError):
+            queue.register("second", catalog)
+        now[0] = 31
+        queue.register("second", catalog)
+        self.assertIsNone(queue.poll("second")["call"])
+        self.assertEqual(queue.get(identifier)["status"], "failed")
+        with self.assertRaises(ValueError):
+            queue.reply(identifier, "first", claimed["lease"], {"success": True})
+        identifier = queue.submit("get_selection", {})["id"]
+        queue.poll("second")
+        for moment in (51, 71):
+            now[0] = moment
+            queue.poll("second")
+        now[0] = 92
+        self.assertEqual(queue.get(identifier)["status"], "failed")
+        for _ in range(32):
+            queue.submit("get_selection", {})
+        with self.assertRaises(ValueError):
+            queue.submit("get_selection", {})
+        queue.register("second", {"tools": [{"name": "get_selection", "class": "write"}]})
+        self.assertIsNone(queue.poll("second")["call"])
+        self.assertTrue(all(c["status"] == "failed" for c in queue.calls.values()))
+        with self.assertRaises(ValueError):
+            queue.register("second", {"tools": [{"name": "unsafe", "class": "unknown"}]})
+
+    def test_only_one_bridge_can_own_project_state(self):
+        with StateDirectoryLock(self.directory.name):
+            with self.assertRaisesRegex(RuntimeError, "Another bridge"):
+                with StateDirectoryLock(self.directory.name):
+                    self.fail("Second bridge must be rejected")
+        with StateDirectoryLock(self.directory.name):
+            pass
+
+    def test_real_child_stdio_and_timeout_without_llm(self):
+        script = Path(self.directory.name) / "fake_cli.py"
+        script.write_text(
+            "import json,sys\n"
+            "sys.stdin.reconfigure(encoding='utf-8')\n"
+            "sys.stdout.reconfigure(encoding='utf-8')\n"
+            "sys.stderr.reconfigure(encoding='utf-8')\n"
+            "prompt=sys.stdin.read()\n"
+            "sys.stderr.write('diagnostic'*10000)\n"
+            "print(json.dumps({'type':'thread.started','thread_id':'fake-session'}),flush=True)\n"
+            "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':prompt.strip()}}),flush=True)\n"
+            "print(json.dumps({'type':'turn.completed'}),flush=True)\n",
+            encoding="utf-8",
+        )
+        job = {"prompt": "Turkce: çözüm", "workspace": self.directory.name,
+               "mode": "read-only", "context": {}, "deadline": time.time() + 5}
+        events = []
+        with patch("providers.locate_executable", return_value=sys.executable), \
+             patch("providers.verify_account"), \
+             patch("providers.build_command", return_value=[sys.executable, str(script)]):
+            session = run_cli({"transport": "codex"}, job, "", lambda kind, text: events.append((kind, text)), lambda: False)
+        self.assertEqual(session, "fake-session")
+        self.assertEqual(events, [("message", "Turkce: çözüm")])
+        # A child that never reads a long stdin must still be terminable.
+        script.write_text("import time\ntime.sleep(10)\n", encoding="utf-8")
+        job["prompt"] = "x" * 32000
+        job["deadline"] = time.time() + 0.2
+        with patch("providers.locate_executable", return_value=sys.executable), \
+             patch("providers.verify_account"), \
+             patch("providers.build_command", return_value=[sys.executable, str(script)]):
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                run_cli({"transport": "codex"}, job, "", lambda *_: None, lambda: False)
+
+    def test_mcp_server_tools_list_filters_read_tools_only(self):
+        token = "test_token_12345"
+        server = NexusServer(("127.0.0.1", 0), self.state, token)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            pairing = {"protocol_version": 1, "url": f"http://127.0.0.1:{server.server_port}", "token": token}
+            (Path(self.directory.name) / "bridge.json").write_text(json.dumps(pairing), encoding="utf-8")
+
+            # Register mixed catalog with read, write, destructive tools
+            self.state.editor_channel.register("editor-1", {
+                "tools": [
+                    {"name": "get_selection", "class": "read", "description": "Get editor selection", "input_schema": {"type": "object"}},
+                    {"name": "list_level_actors", "class": "read", "description": "List actors", "input_schema": {"type": "object"}},
+                    {"name": "spawn_actor", "class": "write", "description": "Spawn actor", "input_schema": {"type": "object"}},
+                    {"name": "delete_actor", "class": "destructive", "description": "Delete actor", "input_schema": {"type": "object"}},
+                ]
+            })
+
+            out = io.StringIO()
+            mcp = NexusMCPServer(state_dir=self.directory.name, stdout=out)
+            mcp.process_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+            response = json.loads(out.getvalue())
+            tools = response["result"]["tools"]
+            tool_names = [t["name"] for t in tools]
+
+            self.assertEqual(len(tools), 3)
+            self.assertIn("get_selection", tool_names)
+            self.assertIn("list_level_actors", tool_names)
+            self.assertIn("spawn_actor", tool_names)
+            self.assertNotIn("delete_actor", tool_names)
+            self.assertEqual(tools[0]["inputSchema"], {"type": "object"})
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_mcp_server_tools_call_round_trip(self):
+        token = "test_token_call_trip"
+        server = NexusServer(("127.0.0.1", 0), self.state, token)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            pairing = {"protocol_version": 1, "url": f"http://127.0.0.1:{server.server_port}", "token": token}
+            (Path(self.directory.name) / "bridge.json").write_text(json.dumps(pairing), encoding="utf-8")
+
+            self.state.editor_channel.register("editor-1", {
+                "tools": [
+                    {"name": "get_selection", "class": "read", "description": "Get editor selection", "input_schema": {"type": "object"}}
+                ]
+            })
+
+            # Background thread to simulate Editor handling the tool call
+            def editor_worker():
+                deadline = time.time() + 2
+                while time.time() < deadline:
+                    poll = self.state.editor_channel.poll("editor-1")
+                    call = poll.get("call")
+                    if call:
+                        self.state.editor_channel.reply(call["id"], "editor-1", call["lease"], {
+                            "success": True,
+                            "summary": "Found 1 actor selected",
+                            "data": {"selected": ["BP_Hero_1"]}
+                        })
+                        return
+                    time.sleep(0.01)
+
+            t = threading.Thread(target=editor_worker, daemon=True)
+            t.start()
+
+            out = io.StringIO()
+            mcp = NexusMCPServer(state_dir=self.directory.name, stdout=out, call_timeout=5.0)
+            mcp.process_message({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {"name": "get_selection", "arguments": {}}
+            })
+            response = json.loads(out.getvalue())
+            self.assertEqual(response["id"], 42)
+            self.assertFalse(response["result"]["isError"])
+            text = response["result"]["content"][0]["text"]
+            self.assertIn("Found 1 actor selected", text)
+            self.assertIn("BP_Hero_1", text)
+            t.join(timeout=2)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_mcp_server_editor_disconnected_error(self):
+        token = "test_token_disconnected"
+        server = NexusServer(("127.0.0.1", 0), self.state, token)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            pairing = {"protocol_version": 1, "url": f"http://127.0.0.1:{server.server_port}", "token": token}
+            (Path(self.directory.name) / "bridge.json").write_text(json.dumps(pairing), encoding="utf-8")
+
+            # No editor registered -> tools/list returns empty list
+            out = io.StringIO()
+            mcp = NexusMCPServer(state_dir=self.directory.name, stdout=out)
+            mcp.process_message({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})
+            resp_list = json.loads(out.getvalue())
+            self.assertEqual(resp_list["result"]["tools"], [])
+
+            # tools/call returns informative error
+            out2 = io.StringIO()
+            mcp2 = NexusMCPServer(state_dir=self.directory.name, stdout=out2)
+            mcp2.process_message({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "get_selection", "arguments": {}}
+            })
+            resp_call = json.loads(out2.getvalue())
+            self.assertTrue(resp_call["result"]["isError"])
+            err_text = resp_call["result"]["content"][0]["text"]
+            self.assertIn("Editor is not connected", err_text)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_provider_mcp_configuration_for_claude_and_codex(self):
+        # 1. Editor is connected with read tools
+        job_with_editor = {
+            "mode": "read-only",
+            "editor_tools": ["get_selection", "list_level_actors"],
+            "state_dir": self.directory.name,
+        }
+
+        # Claude with Editor
+        claude_args = build_command({"transport": "claude"}, "claude.exe", job_with_editor, "")
+        self.assertIn("--strict-mcp-config", claude_args)
+        mcp_cfg_idx = claude_args.index("--mcp-config") + 1
+        mcp_cfg = json.loads(claude_args[mcp_cfg_idx])
+        self.assertIn("nexus", mcp_cfg["mcpServers"])
+        self.assertIn("mcp_server.py", " ".join(mcp_cfg["mcpServers"]["nexus"]["args"]))
+        tools_idx = claude_args.index("--tools") + 1
+        tools_val = claude_args[tools_idx]
+        self.assertIn("Read,Glob,Grep", tools_val)
+        self.assertIn("mcp__nexus__get_selection", tools_val)
+        self.assertIn("mcp__nexus__list_level_actors", tools_val)
+        allowed_idx = claude_args.index("--allowedTools") + 1
+        self.assertEqual(claude_args[allowed_idx], tools_val)
+
+        # Codex with Editor
+        codex_args = build_command(self.state.providers["codex"], "codex.exe", job_with_editor, "thread-1")
+        self.assertIn("--ignore-user-config", codex_args)
+        cmd_flag = [arg for arg in codex_args if arg.startswith("mcp_servers.nexus.command=")]
+        args_flag = [arg for arg in codex_args if arg.startswith("mcp_servers.nexus.args=")]
+        self.assertTrue(bool(cmd_flag), "Codex must configure mcp_servers.nexus.command")
+        self.assertTrue(bool(args_flag), "Codex must configure mcp_servers.nexus.args")
+        self.assertIn("mcp_server.py", args_flag[0])
+
+        # 2. Editor is NOT connected
+        job_without_editor = {"mode": "read-only"}
+        claude_no_editor = build_command({"transport": "claude"}, "claude.exe", job_without_editor, "")
+        self.assertIn('{"mcpServers":{}}', claude_no_editor)
+        self.assertEqual(claude_no_editor[claude_no_editor.index("--tools") + 1], "Read,Glob,Grep")
+
+        codex_no_editor = build_command(self.state.providers["codex"], "codex.exe", job_without_editor, "")
+        self.assertFalse(any("mcp_servers.nexus" in arg for arg in codex_no_editor))
+
+    def test_preview_is_separate_from_execution_and_never_approves(self):
+        queue = EditorToolQueue()
+        queue.register("editor", {"tools": [{"name": "write", "class": "write", "supports_preview": True}]})
+        call = queue.submit("write", {"actor_path": "/Game/Map.Map:PersistentLevel.Cube"})
+        preview = queue.poll("editor")["call"]
+        self.assertEqual(preview["kind"], "preview")
+        self.assertEqual(queue.get(call["id"])["status"], "waiting_approval")
+        result = {"success": True, "data": {"changes": [{"target": "Cube", "field": "x", "before": 0, "after": 1}]}}
+        queue.reply(preview["id"], "editor", preview["lease"], result)
+        queue.reply(preview["id"], "editor", preview["lease"], result)
+        self.assertEqual(queue.list_approvals()["approvals"][0]["preview"], result)
+        self.assertIsNone(queue.poll("editor")["call"])
+        queue.approve(call["id"])
+        execution = queue.poll("editor")["call"]
+        self.assertNotEqual(execution["lease"], preview["lease"])
+        self.assertNotIn("kind", execution)
+        queue.reply(execution["id"], "editor", execution["lease"], {"success": True})
+        self.assertIsNone(queue.poll("editor")["call"])
+
+    def test_failed_preview_keeps_approval_and_late_preview_cannot_finish_write(self):
+        queue = EditorToolQueue()
+        queue.register("editor", {"tools": [{"name": "write", "class": "write", "supports_preview": True}]})
+        call = queue.submit("write", {})
+        preview = queue.poll("editor")["call"]
+        queue.approve(call["id"])
+        execution = queue.poll("editor")["call"]
+        queue.reply(call["id"], "editor", preview["lease"], {"success": False, "error": "Preview failed"})
+        self.assertEqual(queue.get(call["id"])["status"], "running")
+        queue.reply(call["id"], "editor", execution["lease"], {"success": True})
+        call2 = queue.submit("write", {})
+        preview2 = queue.poll("editor")["call"]
+        queue.reply(call2["id"], "editor", preview2["lease"], {"success": False})
+        self.assertEqual(queue.list_approvals()["approvals"][0]["id"], call2["id"])
+
+    def test_content_paths_are_checked_before_approval_and_again_on_approve(self):
+        queue = EditorToolQueue()
+        catalog = {"tools": [{"name": "write", "class": "write"}]}
+        queue.register("editor", catalog, ["/Game/Allowed"])
+        for path in ["/Engine/Cube", "/Game/AllowedOther/Cube", "/Game/Allowed/../Other", "C:/Files", "/Game/Allowed.Other"]:
+            with self.assertRaises(ValueError):
+                queue.submit("write", {"destination_path": path})
+        self.assertFalse(queue.calls)
+        call = queue.submit("write", {"sequence_path": "/Game/Allowed/Sequence.Sequence"})
+        queue.register("editor", catalog, [])
+        with self.assertRaises(ValueError):
+            queue.approve(call["id"])
+        self.assertEqual(queue.get(call["id"])["status"], "waiting_approval")
+
+    def test_only_declared_content_write_targets_are_restricted(self):
+        queue = EditorToolQueue()
+        queue.register("editor", {"tools": [
+            {"name": "spawn_actor", "class": "write", "write_path_arguments": []},
+            {"name": "set_actor_transform", "class": "write", "write_path_arguments": []},
+            {"name": "duplicate_asset", "class": "write", "write_path_arguments": ["destination_path"]},
+            {"name": "set_keyframes", "class": "write", "write_path_arguments": ["sequence_path"]},
+            {"name": "save_assets", "class": "write", "write_path_arguments": ["packages"]},
+            {"name": "rename_asset", "class": "write", "write_path_arguments": ["source_path", "destination_path"]},
+            {"name": "compile_blueprint", "class": "write", "write_path_arguments": ["asset_path", "blueprint_path"]},
+        ]}, ["/Game/NexusTests"])
+        for tool, args in [
+            ("spawn_actor", {"class_path": "/Script/Engine.StaticMeshActor", "asset_path": "/Engine/BasicShapes/Sphere"}),
+            ("set_actor_transform", {"actor_path": "Nexus_TestCube", "location": {"z": 200}}),
+            ("set_actor_transform", {"actor_path": "/Game/OtherMap.OtherMap:PersistentLevel.Cube"}),
+            ("duplicate_asset", {"source_path": "/Engine/Source", "destination_path": "/Game/NexusTests/Copy"}),
+            ("compile_blueprint", {"asset_path": "/Game/NexusTests/BP_Test"}),
+            ("compile_blueprint", {"blueprint_path": "/Game/NexusTests/BP_Test"}),
+        ]:
+            self.assertEqual(queue.submit(tool, args)["status"], "waiting_approval")
+        count = len(queue.calls)
+        for tool, args in [
+            ("set_keyframes", {"sequence_path": "/Game/Elsewhere/Sequence"}),
+            ("duplicate_asset", {"source_path": "/Engine/Source", "destination_path": "/Game/Elsewhere/Copy"}),
+            ("save_assets", {"packages": ["/Game/NexusTests/Sequence", "/Game/Elsewhere/Sequence"]}),
+            ("rename_asset", {"source_path": "/Game/Elsewhere/Source", "destination_path": "/Game/NexusTests/Renamed"}),
+            ("compile_blueprint", {"asset_path": "/Game/Elsewhere/BP_Test"}),
+            ("compile_blueprint", {"blueprint_path": "/Game/Elsewhere/BP_Test"}),
+        ]:
+            with self.assertRaisesRegex(ValueError, "outside"):
+                queue.submit(tool, args)
+        self.assertEqual(len(queue.calls), count)
+        allowed = queue.submit("save_assets", {"packages": ["/Game/NexusTests/Sequence"]})
+        queue.approve(allowed["id"])
+        self.assertEqual(queue.get(allowed["id"])["status"], "queued")
+
+    def test_write_path_metadata_is_validated_and_custom_arguments_are_checked(self):
+        queue = EditorToolQueue()
+        for targets in ["destination_path", [1], [""], None]:
+            with self.assertRaisesRegex(ValueError, "write path"):
+                queue.register("editor", {"tools": [{"name": "custom", "class": "write", "write_path_arguments": targets}]})
+        queue.register("editor", {"tools": [{"name": "custom", "class": "write", "write_path_arguments": ["output"]}]}, ["/Game/NexusTests"])
+        self.assertEqual(queue.catalog()["tools"][0]["write_path_arguments"], ["output"])
+        with self.assertRaisesRegex(ValueError, "outside"):
+            queue.submit("custom", {"output": "/Game/Elsewhere/Asset"})
+        self.assertEqual(queue.submit("custom", {"output": "/Game/NexusTests/Asset"})["status"], "waiting_approval")
+
+    def test_cli_tool_events_are_normalized(self):
+        for kind, expected in [("item.started", "tool_call"), ("item.completed", "tool_result")]:
+            result = decode_event("codex", {"type": kind, "item": {"type": "mcp_tool_call", "id": "one", "tool": "get_selection"}})
+            self.assertEqual(result["tools"][0]["type"], expected)
+            self.assertEqual(result["tools"][0]["name"], "get_selection")
+        result = decode_event("claude", {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "two", "name": "get_selection", "input": {}}]}})
+        self.assertEqual(result["tools"][0]["type"], "tool_call")
+        result = decode_event("claude", {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "two", "content": "ok"}]}})
+        self.assertEqual(result["tools"][0]["type"], "tool_result")
+
+    def test_claude_editor_write_mode_has_no_file_mutation_tools(self):
+        self.release.set()
+        self.state.editor_channel.register("editor", {"tools": [{"name": "get_selection", "class": "read"}, {"name": "set_actor_transform", "class": "write"}]})
+        captured = []
+        self.state.runner = lambda provider, job, *args: captured.append(job) or ""
+        call = self.state.submit(self.request(["claude"], mode="workspace-write"))[0]
+        self.wait_terminal(call["id"])
+        args = build_command({"transport": "claude"}, "claude.exe", captured[0], "")
+        allowed = args[args.index("--allowedTools") + 1].split(",")
+        self.assertIn("mcp__nexus__set_actor_transform", allowed)
+        for forbidden in ["Edit", "Write", "Bash", "NotebookEdit"]:
+            self.assertNotIn(forbidden, allowed)
+        read = self.state.submit(self.request(["claude"], conversation="read"))[0]
+        self.wait_terminal(read["id"])
+        self.assertNotIn("set_actor_transform", captured[1]["editor_tools"])
+
+    def test_codex_resume_rebinds_permissions_and_required_nexus_server(self):
+        for mode in ("read-only", "workspace-write"):
+            job = {"mode": mode, "editor_tools": ["get_selection", "set_actor_transform"],
+                   "state_dir": self.directory.name}
+            args = build_command({"transport": "codex"}, "codex.exe", job, "existing-read-session")
+            child_args = args[args.index("resume") + 2:]
+            self.assertIn('sandbox_mode=' + json.dumps(mode), child_args)
+            self.assertIn('mcp_servers.nexus.required=true', child_args)
+            self.assertIn('mcp_servers.nexus.enabled=true', child_args)
+            self.assertIn('features.apps=false', child_args)
+            mcp_args = json.loads(next(a.split("=", 1)[1] for a in child_args if a.startswith("mcp_servers.nexus.args=")))
+            self.assertEqual("--read-only" in mcp_args, mode == "read-only")
+            self.assertIn(self.directory.name, mcp_args)
+
+    def test_read_only_mcp_hides_and_rejects_write_tools(self):
+        output = io.StringIO()
+        mcp = NexusMCPServer(stdout=output, read_only=True)
+        catalog = {"connected": True, "tools": [{"name": "read", "class": "read"}, {"name": "write", "class": "write"}]}
+        with patch("mcp_server.bridge_request", return_value=catalog) as request:
+            mcp.handle_tools_list(1)
+            self.assertEqual([t["name"] for t in json.loads(output.getvalue())["result"]["tools"]], ["read"])
+            output.seek(0)
+            output.truncate()
+            mcp.handle_tools_call(2, {"name": "write", "arguments": {}})
+            self.assertTrue(json.loads(output.getvalue())["result"]["isError"])
+            self.assertTrue(all(c.args[0] == "GET" for c in request.call_args_list))
+        for transport in ["claude", "codex"]:
+            args = build_command({"transport": transport}, "cli.exe", {"mode": "read-only", "editor_tools": ["read"]}, "")
+            self.assertIn("--read-only", " ".join(args))
+
+    def test_tool_events_persist_with_collapsible_history_marker(self):
+        self.release.set()
+        def runner(provider, job, session, emit, cancelled):
+            emit("tool_call", '{"name":"get_selection"}')
+            emit("tool_result", '{"name":"get_selection","data":{}}')
+            return "session"
+        self.state.runner = runner
+        identifier = self.state.submit(self.request(["codex"]))[0]["id"]
+        result = self.wait_terminal(identifier)
+        self.assertEqual([e["type"] for e in result["events"]][:2], ["tool_call", "tool_result"])
+        transcript = self.state.get_conversation("chat")["transcript"]
+        self.assertIn("🔧 tool_call", transcript)
+        self.assertIn("🔧 tool_result", transcript)
+
+    def test_changed_allowlist_blocks_already_approved_write(self):
+        queue = EditorToolQueue()
+        catalog = {"tools": [{"name": "write", "class": "write"}]}
+        queue.register("editor", catalog)
+        call = queue.submit("write", {"sequence_path": "/Game/Asset.Asset"})
+        queue.approve(call["id"])
+        queue.register("editor", catalog, [])
+        self.assertIsNone(queue.poll("editor")["call"])
+        self.assertEqual(queue.get(call["id"])["status"], "failed")
+
+    def test_shutdown_requires_pairing_and_stops_server(self):
+        server = NexusServer(("127.0.0.1", 0), self.state, "shutdown-test")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for auth, status in [("wrong", 401), ("shutdown-test", 200)]:
+                conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+                conn.request("POST", "/v1/shutdown", body="{}", headers={"Authorization": "Bearer " + auth, "Content-Type": "application/json"})
+                response = conn.getresponse()
+                self.assertEqual(response.status, status)
+                response.read()
+                conn.close()
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_claimed_write_call_is_never_redelivered(self):
+        from editor_channel import EditorToolQueue
+        queue = EditorToolQueue()
+        catalog = {"tools": [{"name": "set_actor_transform", "class": "write", "input_schema": {}},
+                             {"name": "get_selection", "class": "read", "input_schema": {}}]}
+        queue.register("editor", catalog)
+        write = queue.submit("set_actor_transform", {})["id"]
+        queue.approve(write)
+        self.assertEqual(queue.poll("editor")["call"]["id"], write)
+        read = queue.submit("get_selection", {})["id"]
+        # Editor restarts and re-registers without replying: the claimed write must fail, not replay.
+        queue.register("editor", catalog)
+        self.assertEqual(queue.poll("editor")["call"]["id"], read)
+        self.assertEqual(queue.get(write)["status"], "failed")
+        self.assertIn("outcome unknown", queue.get(write)["result"]["error"])
+
+    def test_write_tool_approval_and_execution_flow(self):
+        token = "test_token_approval_flow"
+        server = NexusServer(("127.0.0.1", 0), self.state, token)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        def request(route, body=None):
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+            headers = {"Content-Type": "application/json", "Authorization": "Bearer " + token}
+            connection.request("POST" if body is not None else "GET", route,
+                               body=json.dumps(body) if body is not None else None, headers=headers)
+            response = connection.getresponse()
+            result = (response.status, json.loads(response.read()))
+            connection.close()
+            return result
+        try:
+            # Register editor with write tool
+            catalog = {"tools": [
+                {"name": "set_actor_transform", "class": "write", "description": "Set actor transform", "input_schema": {"type": "object"}}
+            ]}
+            self.assertEqual(request("/v1/editor/catalog", {"editor_id": "editor-write", "catalog": catalog})[0], 200)
+
+            # Submit write call -> enters waiting_approval
+            call_resp = request("/v1/editor/calls", {"tool": "set_actor_transform", "arguments": {"actor_path": "/Game/Actor"}})
+            self.assertEqual(call_resp[0], 200)
+            call_id = call_resp[1]["id"]
+            self.assertEqual(call_resp[1]["status"], "waiting_approval")
+
+            # Check GET /v1/editor/approvals
+            appr_resp = request("/v1/editor/approvals")
+            self.assertEqual(appr_resp[0], 200)
+            self.assertEqual(len(appr_resp[1]["approvals"]), 1)
+            self.assertEqual(appr_resp[1]["approvals"][0]["id"], call_id)
+            self.assertEqual(appr_resp[1]["approvals"][0]["tool"], "set_actor_transform")
+
+            # Editor polls before approval -> should NOT receive the call
+            poll1 = request("/v1/editor/poll", {"editor_id": "editor-write"})
+            self.assertEqual(poll1[0], 200)
+            self.assertIsNone(poll1[1]["call"])
+
+            # User approves via POST /v1/editor/calls/<id>/approve
+            approve_resp = request(f"/v1/editor/calls/{call_id}/approve", {})
+            self.assertEqual(approve_resp[0], 200)
+            self.assertEqual(approve_resp[1]["status"], "queued")
+
+            # Approvals list is now empty
+            self.assertEqual(len(request("/v1/editor/approvals")[1]["approvals"]), 0)
+
+            # Now editor poll claims the approved call
+            poll2 = request("/v1/editor/poll", {"editor_id": "editor-write"})
+            self.assertEqual(poll2[0], 200)
+            self.assertIsNotNone(poll2[1]["call"])
+            self.assertEqual(poll2[1]["call"]["id"], call_id)
+
+            # Editor replies
+            reply_resp = request("/v1/editor/reply", {
+                "editor_id": "editor-write",
+                "id": call_id,
+                "lease": poll2[1]["call"]["lease"],
+                "result": {"success": True, "summary": "Actor moved", "data": {}}
+            })
+            self.assertEqual(reply_resp[0], 200)
+
+            # Call is completed
+            final_call = request(f"/v1/editor/calls/{call_id}")
+            self.assertEqual(final_call[1]["status"], "completed")
+            self.assertTrue(final_call[1]["result"]["success"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_write_tool_rejection_flow(self):
+        token = "test_token_rejection_flow"
+        server = NexusServer(("127.0.0.1", 0), self.state, token)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        def request(route, body=None):
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+            headers = {"Content-Type": "application/json", "Authorization": "Bearer " + token}
+            connection.request("POST" if body is not None else "GET", route,
+                               body=json.dumps(body) if body is not None else None, headers=headers)
+            response = connection.getresponse()
+            result = (response.status, json.loads(response.read()))
+            connection.close()
+            return result
+        try:
+            catalog = {"tools": [
+                {"name": "set_actor_transform", "class": "write", "description": "Set transform", "input_schema": {"type": "object"}}
+            ]}
+            request("/v1/editor/catalog", {"editor_id": "editor-rej", "catalog": catalog})
+            call_resp = request("/v1/editor/calls", {"tool": "set_actor_transform", "arguments": {}})
+            call_id = call_resp[1]["id"]
+            self.assertEqual(call_resp[1]["status"], "waiting_approval")
+
+            # Reject with reason
+            rej_resp = request(f"/v1/editor/calls/{call_id}/reject", {"reason": "Declined by user"})
+            self.assertEqual(rej_resp[0], 200)
+            self.assertEqual(rej_resp[1]["status"], "failed")
+
+            # Check call status
+            call_status = request(f"/v1/editor/calls/{call_id}")
+            self.assertEqual(call_status[1]["status"], "failed")
+            self.assertIn("Declined by user", call_status[1]["result"]["error"])
+
+            # Approvals list is empty
+            self.assertEqual(len(request("/v1/editor/approvals")[1]["approvals"]), 0)
+
+            # Cannot approve already rejected call
+            self.assertEqual(request(f"/v1/editor/calls/{call_id}/approve", {})[0], 400)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_write_tool_approval_timeout(self):
+        now = [100.0]
+        queue = EditorToolQueue(clock=lambda: now[0])
+        catalog = {"tools": [
+            {"name": "set_actor_transform", "class": "write", "description": "Set transform", "input_schema": {}}
+        ]}
+        queue.register("editor-timeout", catalog)
+        call = queue.submit("set_actor_transform", {})
+        call_id = call["id"]
+        self.assertEqual(call["status"], "waiting_approval")
+        self.assertEqual(len(queue.list_approvals()["approvals"]), 1)
+
+        # Advance clock by 301 seconds (past 300s approval deadline)
+        now[0] += 301.0
+        queue.expire()
+
+        call_info = queue.get(call_id)
+        self.assertEqual(call_info["status"], "failed")
+        self.assertIn("timed out", call_info["result"]["error"])
+        self.assertEqual(len(queue.list_approvals()["approvals"]), 0)
+        with self.assertRaises(ValueError):
+            queue.approve(call_id)
+
+    def test_mcp_server_write_tool_call_flow_approve_and_reject(self):
+        token = "test_token_mcp_write_tool"
+        server = NexusServer(("127.0.0.1", 0), self.state, token)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            pairing = {"protocol_version": 1, "url": f"http://127.0.0.1:{server.server_port}", "token": token}
+            (Path(self.directory.name) / "bridge.json").write_text(json.dumps(pairing), encoding="utf-8")
+
+            self.state.editor_channel.register("editor-mcp", {
+                "tools": [
+                    {"name": "set_actor_transform", "class": "write", "description": "Set transform", "input_schema": {"type": "object"}}
+                ]
+            })
+
+            # Case 1: Approval flow
+            def approval_and_editor_worker():
+                deadline = time.time() + 5
+                approved = False
+                while time.time() < deadline:
+                    if not approved:
+                        approvals = self.state.editor_channel.list_approvals()["approvals"]
+                        if approvals:
+                            self.state.editor_channel.approve(approvals[0]["id"])
+                            approved = True
+                    else:
+                        poll = self.state.editor_channel.poll("editor-mcp")
+                        call = poll.get("call")
+                        if call:
+                            self.state.editor_channel.reply(call["id"], "editor-mcp", call["lease"], {
+                                "success": True,
+                                "summary": "Actor transform set",
+                                "data": {"x": 100, "y": 200, "z": 300}
+                            })
+                            return
+                    time.sleep(0.02)
+
+            t = threading.Thread(target=approval_and_editor_worker, daemon=True)
+            t.start()
+
+            out = io.StringIO()
+            mcp = NexusMCPServer(state_dir=self.directory.name, stdout=out, call_timeout=5.0)
+            mcp.process_message({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {"name": "set_actor_transform", "arguments": {"actor_path": "/Game/Actor"}}
+            })
+            resp = json.loads(out.getvalue())
+            self.assertEqual(resp["id"], 100)
+            self.assertFalse(resp["result"]["isError"])
+            self.assertIn("Actor transform set", resp["result"]["content"][0]["text"])
+            t.join(timeout=2)
+
+            # Case 2: Rejection flow
+            def rejection_worker():
+                deadline = time.time() + 5
+                while time.time() < deadline:
+                    approvals = self.state.editor_channel.list_approvals()["approvals"]
+                    if approvals:
+                        self.state.editor_channel.reject(approvals[0]["id"], "Denied by user")
+                        return
+                    time.sleep(0.02)
+
+            t_rej = threading.Thread(target=rejection_worker, daemon=True)
+            t_rej.start()
+
+            out_rej = io.StringIO()
+            mcp_rej = NexusMCPServer(state_dir=self.directory.name, stdout=out_rej, call_timeout=5.0)
+            mcp_rej.process_message({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {"name": "set_actor_transform", "arguments": {"actor_path": "/Game/Actor"}}
+            })
+            resp_rej = json.loads(out_rej.getvalue())
+            self.assertEqual(resp_rej["id"], 101)
+            self.assertTrue(resp_rej["result"]["isError"])
+            self.assertIn("Denied by user", resp_rej["result"]["content"][0]["text"])
+            t_rej.join(timeout=2)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+
+if __name__ == "__main__":
+    unittest.main()
