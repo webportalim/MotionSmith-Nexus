@@ -30,7 +30,7 @@ TSharedPtr<FJsonObject> FNexusToolCompileBlueprint::GetInputSchema() const
     return Schema;
 }
 
-static FString BlueprintStatusToString(EBlueprintStatus Status)
+static FString BlueprintCompileStatusToString(EBlueprintStatus Status)
 {
     switch (Status)
     {
@@ -95,8 +95,8 @@ FNexusToolResult FNexusToolCompileBlueprint::Execute(const TSharedPtr<FJsonObjec
 
     TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("blueprint_path"), BpPath);
-    Data->SetStringField(TEXT("status_before"), BlueprintStatusToString(StatusBefore));
-    Data->SetStringField(TEXT("status_after"), BlueprintStatusToString(StatusAfter));
+    Data->SetStringField(TEXT("status_before"), BlueprintCompileStatusToString(StatusBefore));
+    Data->SetStringField(TEXT("status_after"), BlueprintCompileStatusToString(StatusAfter));
     Data->SetBoolField(TEXT("is_up_to_date"), StatusAfter == BS_UpToDate || StatusAfter == BS_UpToDateWithWarnings);
     Data->SetBoolField(TEXT("has_errors"), StatusAfter == BS_Error);
 
@@ -114,7 +114,7 @@ FNexusToolResult FNexusToolCompileBlueprint::Execute(const TSharedPtr<FJsonObjec
     Data->SetNumberField(TEXT("warning_count"), CompilerLog.NumWarnings);
 
     const FString Summary = FString::Printf(TEXT("Compiled Blueprint '%s': %s (was %s)."),
-        *BP->GetName(), *BlueprintStatusToString(StatusAfter), *BlueprintStatusToString(StatusBefore));
+        *BP->GetName(), *BlueprintCompileStatusToString(StatusAfter), *BlueprintCompileStatusToString(StatusBefore));
     return FNexusToolResult::Ok(Data, Summary);
 }
 
@@ -130,7 +130,7 @@ FNexusToolResult FNexusToolCompileBlueprint::Preview(const TSharedPtr<FJsonObjec
     TSharedRef<FJsonObject> Change = MakeShared<FJsonObject>();
     Change->SetStringField(TEXT("target"), BP->GetName());
     Change->SetStringField(TEXT("field"), TEXT("compile_status"));
-    Change->SetStringField(TEXT("before"), BlueprintStatusToString(BP->Status));
+    Change->SetStringField(TEXT("before"), BlueprintCompileStatusToString(BP->Status));
     Change->SetStringField(TEXT("after"), TEXT("UpToDate"));
     ChangesArray.Add(MakeShared<FJsonValueObject>(Change));
 
@@ -138,6 +138,6 @@ FNexusToolResult FNexusToolCompileBlueprint::Preview(const TSharedPtr<FJsonObjec
     RootData->SetArrayField(TEXT("changes"), ChangesArray);
 
     const FString Summary = FString::Printf(TEXT("Preview: would compile Blueprint '%s' (current status: %s)."),
-        *BP->GetName(), *BlueprintStatusToString(BP->Status));
+        *BP->GetName(), *BlueprintCompileStatusToString(BP->Status));
     return FNexusToolResult::Ok(RootData, Summary);
 }

@@ -210,7 +210,10 @@ Durum simgeleri için bkz. [README.md](README.md). Fazlar için bkz. [ROADMAP.md
 
 **Kabul:** Bir agent görevinin yaptığı tüm değişiklikler (dosya + asset) tek adımda geri alınabiliyor.
 
-### F20 — Prompt Presets · Faz 3 · ⬜
-**Amaç:** "Code Review", "Fix Compile Errors", "Analyze Blueprint", "Optimize Level" gibi hazır görevler. Agent rolleri (Reviewer, Technical Artist…) de preset olarak tanımlanır.
+### F20 — Prompt Presets · Faz 3 · ✅
+**Amaç:** "Code Review", "Fix Compile Errors", "Analyze Blueprint", "Optimize Level", "Animate Selection" gibi hazır görevler. Agent rolleri (Reviewer, Technical Artist…) de preset olarak tanımlanır.
 
 **Kabul:** Kullanıcı kendi preset'ini ekleyebiliyor; preset doğru provider, mod ve bağlamla gönderiliyor.
+- [x] 10 hazır preset (`FNexusPreset` ve `presets.json` yapılandırması).
+- [x] Panelde ComboBox seçicisi üzerinden prompt doldurma, yazma ve bağlam izinlerini otomatik ayarlama.
+- [x] Canlı Editor ortamında başarıyla test edildi ve doğrulandı (2026-10-13).

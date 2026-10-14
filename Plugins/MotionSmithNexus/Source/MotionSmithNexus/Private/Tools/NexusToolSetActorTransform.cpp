@@ -14,7 +14,7 @@ TSharedPtr<FJsonObject> FNexusToolSetActorTransform::GetInputSchema() const
 
     TSharedPtr<FJsonObject> ActorProp = MakeShared<FJsonObject>();
     ActorProp->SetStringField(TEXT("type"), TEXT("string"));
-    ActorProp->SetStringField(TEXT("description"), TEXT("Path name, label, or name of the actor to modify in the level."));
+    ActorProp->SetStringField(TEXT("description"), TEXT("Path name, label, or name of the actor to modify in the level (for single actor update)."));
     Properties->SetObjectField(TEXT("actor"), ActorProp);
 
     TSharedPtr<FJsonObject> LocationProp = MakeShared<FJsonObject>();
@@ -32,72 +32,47 @@ TSharedPtr<FJsonObject> FNexusToolSetActorTransform::GetInputSchema() const
     ScaleProp->SetStringField(TEXT("description"), TEXT("Optional new scale {x, y, z}."));
     Properties->SetObjectField(TEXT("scale"), ScaleProp);
 
-    Schema->SetObjectField(TEXT("properties"), Properties);
+    TSharedPtr<FJsonObject> TransformsProp = MakeShared<FJsonObject>();
+    TransformsProp->SetStringField(TEXT("type"), TEXT("array"));
+    TransformsProp->SetStringField(TEXT("description"), TEXT("Batch mode: array of {actor, location, rotation, scale} to apply multiple transform updates in a single call with a single user approval card."));
+    Properties->SetObjectField(TEXT("transforms"), TransformsProp);
 
-    TArray<TSharedPtr<FJsonValue>> Required;
-    Required.Add(MakeShared<FJsonValueString>(TEXT("actor")));
-    Schema->SetArrayField(TEXT("required"), Required);
+    Schema->SetObjectField(TEXT("properties"), Properties);
 
     INexusEditorTool::AddArgumentAlias(Schema, TEXT("actor"), TEXT("actor_path"));
     return Schema;
 }
 
-FNexusToolResult FNexusToolSetActorTransform::Execute(const TSharedPtr<FJsonObject>& Arguments)
+static AActor* FindTargetActor(UWorld* World, const FString& InPath)
 {
-    check(IsInGameThread());
-
-    if (!GEditor)
-    {
-        return FNexusToolResult::Fail(TEXT("GEditor instance is not available."));
-    }
-
-    if (!Arguments.IsValid())
-    {
-        return FNexusToolResult::Fail(TEXT("Missing arguments. 'actor' is required."));
-    }
-
-    FString ActorPath;
-    if (!INexusEditorTool::TryGetArgument(Arguments, TEXT("actor"), TEXT("actor_path"), ActorPath) || ActorPath.TrimStartAndEnd().IsEmpty())
-    {
-        return FNexusToolResult::Fail(TEXT("'actor' is required and must not be empty."));
-    }
-    ActorPath = ActorPath.TrimStartAndEnd();
-
-    UWorld* World = GEditor->GetEditorWorldContext().World();
-    if (!World)
-    {
-        return FNexusToolResult::Fail(TEXT("No active editor world found."));
-    }
-
-    AActor* TargetActor = FindObject<AActor>(nullptr, *ActorPath);
-    if (!TargetActor)
+    if (InPath.IsEmpty()) return nullptr;
+    AActor* TargetActor = FindObject<AActor>(nullptr, *InPath);
+    if (!TargetActor && World)
     {
         for (TActorIterator<AActor> It(World); It; ++It)
         {
             AActor* Actor = *It;
-            if (Actor && (Actor->GetPathName() == ActorPath || Actor->GetActorLabel() == ActorPath || Actor->GetName() == ActorPath))
+            if (Actor && (Actor->GetPathName() == InPath || Actor->GetActorLabel() == InPath || Actor->GetName() == InPath))
             {
                 TargetActor = Actor;
                 break;
             }
         }
     }
+    return TargetActor;
+}
 
-    if (!TargetActor)
-    {
-        return FNexusToolResult::Fail(FString::Printf(TEXT("Actor '%s' could not be found in the current level."), *ActorPath));
-    }
-
-    // Call Modify() before modifying the actor (transaction managed by executor)
+static bool ApplyTransformToObject(AActor* TargetActor, const TSharedPtr<FJsonObject>& ItemArgs, FTransform& OutNewTransform)
+{
+    if (!TargetActor || !ItemArgs.IsValid()) return false;
     TargetActor->Modify();
-
     const FTransform CurrentTransform = TargetActor->GetActorTransform();
     FVector Location = CurrentTransform.GetLocation();
     FRotator Rotation = CurrentTransform.Rotator();
     FVector Scale = CurrentTransform.GetScale3D();
 
     const TSharedPtr<FJsonObject>* LocObj = nullptr;
-    if (Arguments->TryGetObjectField(TEXT("location"), LocObj) && LocObj && LocObj->IsValid())
+    if (ItemArgs->TryGetObjectField(TEXT("location"), LocObj) && LocObj && LocObj->IsValid())
     {
         double Val = 0.0;
         if ((*LocObj)->TryGetNumberField(TEXT("x"), Val)) Location.X = Val;
@@ -106,7 +81,7 @@ FNexusToolResult FNexusToolSetActorTransform::Execute(const TSharedPtr<FJsonObje
     }
 
     const TSharedPtr<FJsonObject>* RotObj = nullptr;
-    if (Arguments->TryGetObjectField(TEXT("rotation"), RotObj) && RotObj && RotObj->IsValid())
+    if (ItemArgs->TryGetObjectField(TEXT("rotation"), RotObj) && RotObj && RotObj->IsValid())
     {
         double Val = 0.0;
         if ((*RotObj)->TryGetNumberField(TEXT("pitch"), Val)) Rotation.Pitch = Val;
@@ -115,7 +90,7 @@ FNexusToolResult FNexusToolSetActorTransform::Execute(const TSharedPtr<FJsonObje
     }
 
     const TSharedPtr<FJsonObject>* ScaleObj = nullptr;
-    if (Arguments->TryGetObjectField(TEXT("scale"), ScaleObj) && ScaleObj && ScaleObj->IsValid())
+    if (ItemArgs->TryGetObjectField(TEXT("scale"), ScaleObj) && ScaleObj && ScaleObj->IsValid())
     {
         double Val = 0.0;
         if ((*ScaleObj)->TryGetNumberField(TEXT("x"), Val)) Scale.X = Val;
@@ -123,94 +98,23 @@ FNexusToolResult FNexusToolSetActorTransform::Execute(const TSharedPtr<FJsonObje
         if ((*ScaleObj)->TryGetNumberField(TEXT("z"), Val)) Scale.Z = Val;
     }
 
-    const FTransform NewTransform(Rotation, Location, Scale);
-    TargetActor->SetActorTransform(NewTransform, false, nullptr, ETeleportType::TeleportPhysics);
+    OutNewTransform = FTransform(Rotation, Location, Scale);
+    TargetActor->SetActorTransform(OutNewTransform, false, nullptr, ETeleportType::TeleportPhysics);
     TargetActor->PostEditMove(true);
-
-    TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
-    Data->SetStringField(TEXT("actor_label"), TargetActor->GetActorLabel());
-    Data->SetStringField(TEXT("actor_path"), TargetActor->GetPathName());
-
-    TSharedRef<FJsonObject> OutTransform = MakeShared<FJsonObject>();
-    TSharedRef<FJsonObject> OutLoc = MakeShared<FJsonObject>();
-    OutLoc->SetNumberField(TEXT("x"), Location.X);
-    OutLoc->SetNumberField(TEXT("y"), Location.Y);
-    OutLoc->SetNumberField(TEXT("z"), Location.Z);
-    OutTransform->SetObjectField(TEXT("location"), OutLoc);
-
-    TSharedRef<FJsonObject> OutRot = MakeShared<FJsonObject>();
-    OutRot->SetNumberField(TEXT("pitch"), Rotation.Pitch);
-    OutRot->SetNumberField(TEXT("yaw"), Rotation.Yaw);
-    OutRot->SetNumberField(TEXT("roll"), Rotation.Roll);
-    OutTransform->SetObjectField(TEXT("rotation"), OutRot);
-
-    TSharedRef<FJsonObject> OutScale = MakeShared<FJsonObject>();
-    OutScale->SetNumberField(TEXT("x"), Scale.X);
-    OutScale->SetNumberField(TEXT("y"), Scale.Y);
-    OutScale->SetNumberField(TEXT("z"), Scale.Z);
-    OutTransform->SetObjectField(TEXT("scale"), OutScale);
-
-    Data->SetObjectField(TEXT("new_transform"), OutTransform);
-
-    const FString Summary = FString::Printf(TEXT("Successfully updated transform for actor '%s'."), *TargetActor->GetActorLabel());
-    return FNexusToolResult::Ok(Data, Summary);
+    return true;
 }
 
-FNexusToolResult FNexusToolSetActorTransform::Preview(const TSharedPtr<FJsonObject>& Arguments)
+static void CollectPreviewChanges(AActor* TargetActor, const TSharedPtr<FJsonObject>& ItemArgs, TArray<TSharedPtr<FJsonValue>>& ChangesArray)
 {
-    check(IsInGameThread());
-
-    if (!GEditor)
-    {
-        return FNexusToolResult::Fail(TEXT("GEditor instance is not available."));
-    }
-
-    if (!Arguments.IsValid())
-    {
-        return FNexusToolResult::Fail(TEXT("Missing arguments. 'actor' is required."));
-    }
-
-    FString ActorPath;
-    if (!INexusEditorTool::TryGetArgument(Arguments, TEXT("actor"), TEXT("actor_path"), ActorPath) || ActorPath.TrimStartAndEnd().IsEmpty())
-    {
-        return FNexusToolResult::Fail(TEXT("'actor' is required and must not be empty."));
-    }
-    ActorPath = ActorPath.TrimStartAndEnd();
-
-    UWorld* World = GEditor->GetEditorWorldContext().World();
-    if (!World)
-    {
-        return FNexusToolResult::Fail(TEXT("No active editor world found."));
-    }
-
-    AActor* TargetActor = FindObject<AActor>(nullptr, *ActorPath);
-    if (!TargetActor)
-    {
-        for (TActorIterator<AActor> It(World); It; ++It)
-        {
-            AActor* Actor = *It;
-            if (Actor && (Actor->GetPathName() == ActorPath || Actor->GetActorLabel() == ActorPath || Actor->GetName() == ActorPath))
-            {
-                TargetActor = Actor;
-                break;
-            }
-        }
-    }
-
-    if (!TargetActor)
-    {
-        return FNexusToolResult::Fail(FString::Printf(TEXT("Actor '%s' could not be found in the current level."), *ActorPath));
-    }
-
+    if (!TargetActor || !ItemArgs.IsValid()) return;
     const FTransform CurrentTransform = TargetActor->GetActorTransform();
     FVector NewLocation = CurrentTransform.GetLocation();
     FRotator NewRotation = CurrentTransform.Rotator();
     FVector NewScale = CurrentTransform.GetScale3D();
-
     bool bHasLoc = false, bHasRot = false, bHasScale = false;
 
     const TSharedPtr<FJsonObject>* LocObj = nullptr;
-    if (Arguments->TryGetObjectField(TEXT("location"), LocObj) && LocObj && LocObj->IsValid())
+    if (ItemArgs->TryGetObjectField(TEXT("location"), LocObj) && LocObj && LocObj->IsValid())
     {
         double Val = 0.0;
         if ((*LocObj)->TryGetNumberField(TEXT("x"), Val)) { NewLocation.X = Val; bHasLoc = true; }
@@ -219,7 +123,7 @@ FNexusToolResult FNexusToolSetActorTransform::Preview(const TSharedPtr<FJsonObje
     }
 
     const TSharedPtr<FJsonObject>* RotObj = nullptr;
-    if (Arguments->TryGetObjectField(TEXT("rotation"), RotObj) && RotObj && RotObj->IsValid())
+    if (ItemArgs->TryGetObjectField(TEXT("rotation"), RotObj) && RotObj && RotObj->IsValid())
     {
         double Val = 0.0;
         if ((*RotObj)->TryGetNumberField(TEXT("pitch"), Val)) { NewRotation.Pitch = Val; bHasRot = true; }
@@ -228,7 +132,7 @@ FNexusToolResult FNexusToolSetActorTransform::Preview(const TSharedPtr<FJsonObje
     }
 
     const TSharedPtr<FJsonObject>* ScaleObj = nullptr;
-    if (Arguments->TryGetObjectField(TEXT("scale"), ScaleObj) && ScaleObj && ScaleObj->IsValid())
+    if (ItemArgs->TryGetObjectField(TEXT("scale"), ScaleObj) && ScaleObj && ScaleObj->IsValid())
     {
         double Val = 0.0;
         if ((*ScaleObj)->TryGetNumberField(TEXT("x"), Val)) { NewScale.X = Val; bHasScale = true; }
@@ -236,7 +140,6 @@ FNexusToolResult FNexusToolSetActorTransform::Preview(const TSharedPtr<FJsonObje
         if ((*ScaleObj)->TryGetNumberField(TEXT("z"), Val)) { NewScale.Z = Val; bHasScale = true; }
     }
 
-    TArray<TSharedPtr<FJsonValue>> ChangesArray;
     const FString TargetLabel = TargetActor->GetActorLabel();
 
     auto MakeVecObj = [](const FVector& V) {
@@ -281,11 +184,185 @@ FNexusToolResult FNexusToolSetActorTransform::Preview(const TSharedPtr<FJsonObje
         Change->SetObjectField(TEXT("after"), MakeVecObj(NewScale));
         ChangesArray.Add(MakeShared<FJsonValueObject>(Change));
     }
+}
+
+FNexusToolResult FNexusToolSetActorTransform::Execute(const TSharedPtr<FJsonObject>& Arguments)
+{
+    check(IsInGameThread());
+
+    if (!GEditor)
+    {
+        return FNexusToolResult::Fail(TEXT("GEditor instance is not available."));
+    }
+
+    if (!Arguments.IsValid())
+    {
+        return FNexusToolResult::Fail(TEXT("Missing arguments. 'actor' or 'transforms' is required."));
+    }
+
+    UWorld* World = GEditor->GetEditorWorldContext().World();
+    if (!World)
+    {
+        return FNexusToolResult::Fail(TEXT("No active editor world found."));
+    }
+
+    // Check for batch mode first
+    const TArray<TSharedPtr<FJsonValue>>* TransformsArray = nullptr;
+    if (Arguments->TryGetArrayField(TEXT("transforms"), TransformsArray) && TransformsArray && TransformsArray->Num() > 0)
+    {
+        TArray<TSharedPtr<FJsonValue>> Results;
+        int32 SucceededCount = 0;
+        for (const TSharedPtr<FJsonValue>& Val : *TransformsArray)
+        {
+            if (!Val.IsValid()) continue;
+            TSharedPtr<FJsonObject> Item = Val->AsObject();
+            if (!Item.IsValid()) continue;
+
+            FString ItemPath;
+            if (!INexusEditorTool::TryGetArgument(Item, TEXT("actor"), TEXT("actor_path"), ItemPath) || ItemPath.TrimStartAndEnd().IsEmpty())
+            {
+                continue;
+            }
+            AActor* TargetActor = FindTargetActor(World, ItemPath.TrimStartAndEnd());
+            if (!TargetActor) continue;
+
+            FTransform NewTransform;
+            if (ApplyTransformToObject(TargetActor, Item, NewTransform))
+            {
+                SucceededCount++;
+                TSharedRef<FJsonObject> ResObj = MakeShared<FJsonObject>();
+                ResObj->SetStringField(TEXT("actor_label"), TargetActor->GetActorLabel());
+                Results.Add(MakeShared<FJsonValueObject>(ResObj));
+            }
+        }
+
+        TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
+        Data->SetNumberField(TEXT("updated_count"), SucceededCount);
+        Data->SetArrayField(TEXT("results"), Results);
+        const FString Summary = FString::Printf(TEXT("Successfully updated transforms for %d actor(s)."), SucceededCount);
+        return FNexusToolResult::Ok(Data, Summary);
+    }
+
+    // Single actor mode
+    FString ActorPath;
+    if (!INexusEditorTool::TryGetArgument(Arguments, TEXT("actor"), TEXT("actor_path"), ActorPath) || ActorPath.TrimStartAndEnd().IsEmpty())
+    {
+        return FNexusToolResult::Fail(TEXT("'actor' or 'transforms' is required and must not be empty."));
+    }
+    ActorPath = ActorPath.TrimStartAndEnd();
+
+    AActor* TargetActor = FindTargetActor(World, ActorPath);
+    if (!TargetActor)
+    {
+        return FNexusToolResult::Fail(FString::Printf(TEXT("Actor '%s' could not be found in the current level."), *ActorPath));
+    }
+
+    FTransform NewTransform;
+    ApplyTransformToObject(TargetActor, Arguments, NewTransform);
+
+    TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetStringField(TEXT("actor_label"), TargetActor->GetActorLabel());
+    Data->SetStringField(TEXT("actor_path"), TargetActor->GetPathName());
+
+    const FVector Location = NewTransform.GetLocation();
+    const FRotator Rotation = NewTransform.Rotator();
+    const FVector Scale = NewTransform.GetScale3D();
+
+    TSharedRef<FJsonObject> OutTransform = MakeShared<FJsonObject>();
+    TSharedRef<FJsonObject> OutLoc = MakeShared<FJsonObject>();
+    OutLoc->SetNumberField(TEXT("x"), Location.X);
+    OutLoc->SetNumberField(TEXT("y"), Location.Y);
+    OutLoc->SetNumberField(TEXT("z"), Location.Z);
+    OutTransform->SetObjectField(TEXT("location"), OutLoc);
+
+    TSharedRef<FJsonObject> OutRot = MakeShared<FJsonObject>();
+    OutRot->SetNumberField(TEXT("pitch"), Rotation.Pitch);
+    OutRot->SetNumberField(TEXT("yaw"), Rotation.Yaw);
+    OutRot->SetNumberField(TEXT("roll"), Rotation.Roll);
+    OutTransform->SetObjectField(TEXT("rotation"), OutRot);
+
+    TSharedRef<FJsonObject> OutScale = MakeShared<FJsonObject>();
+    OutScale->SetNumberField(TEXT("x"), Scale.X);
+    OutScale->SetNumberField(TEXT("y"), Scale.Y);
+    OutScale->SetNumberField(TEXT("z"), Scale.Z);
+    OutTransform->SetObjectField(TEXT("scale"), OutScale);
+
+    Data->SetObjectField(TEXT("new_transform"), OutTransform);
+
+    const FString Summary = FString::Printf(TEXT("Successfully updated transform for actor '%s'."), *TargetActor->GetActorLabel());
+    return FNexusToolResult::Ok(Data, Summary);
+}
+
+FNexusToolResult FNexusToolSetActorTransform::Preview(const TSharedPtr<FJsonObject>& Arguments)
+{
+    check(IsInGameThread());
+
+    if (!GEditor)
+    {
+        return FNexusToolResult::Fail(TEXT("GEditor instance is not available."));
+    }
+
+    if (!Arguments.IsValid())
+    {
+        return FNexusToolResult::Fail(TEXT("Missing arguments. 'actor' or 'transforms' is required."));
+    }
+
+    UWorld* World = GEditor->GetEditorWorldContext().World();
+    if (!World)
+    {
+        return FNexusToolResult::Fail(TEXT("No active editor world found."));
+    }
+
+    // Check for batch mode preview
+    const TArray<TSharedPtr<FJsonValue>>* TransformsArray = nullptr;
+    if (Arguments->TryGetArrayField(TEXT("transforms"), TransformsArray) && TransformsArray && TransformsArray->Num() > 0)
+    {
+        TArray<TSharedPtr<FJsonValue>> ChangesArray;
+        for (const TSharedPtr<FJsonValue>& Val : *TransformsArray)
+        {
+            if (!Val.IsValid()) continue;
+            TSharedPtr<FJsonObject> Item = Val->AsObject();
+            if (!Item.IsValid()) continue;
+
+            FString ItemPath;
+            if (!INexusEditorTool::TryGetArgument(Item, TEXT("actor"), TEXT("actor_path"), ItemPath) || ItemPath.TrimStartAndEnd().IsEmpty())
+            {
+                continue;
+            }
+            AActor* TargetActor = FindTargetActor(World, ItemPath.TrimStartAndEnd());
+            if (TargetActor)
+            {
+                CollectPreviewChanges(TargetActor, Item, ChangesArray);
+            }
+        }
+
+        TSharedRef<FJsonObject> RootData = MakeShared<FJsonObject>();
+        RootData->SetArrayField(TEXT("changes"), ChangesArray);
+        const FString PreviewSummary = FString::Printf(TEXT("Preview: would update transforms for %d actor(s)."), TransformsArray->Num());
+        return FNexusToolResult::Ok(RootData, PreviewSummary);
+    }
+
+    // Single actor mode preview
+    FString ActorPath;
+    if (!INexusEditorTool::TryGetArgument(Arguments, TEXT("actor"), TEXT("actor_path"), ActorPath) || ActorPath.TrimStartAndEnd().IsEmpty())
+    {
+        return FNexusToolResult::Fail(TEXT("'actor' or 'transforms' is required and must not be empty."));
+    }
+    ActorPath = ActorPath.TrimStartAndEnd();
+
+    AActor* TargetActor = FindTargetActor(World, ActorPath);
+    if (!TargetActor)
+    {
+        return FNexusToolResult::Fail(FString::Printf(TEXT("Actor '%s' could not be found in the current level."), *ActorPath));
+    }
+
+    TArray<TSharedPtr<FJsonValue>> ChangesArray;
+    CollectPreviewChanges(TargetActor, Arguments, ChangesArray);
 
     TSharedRef<FJsonObject> RootData = MakeShared<FJsonObject>();
     RootData->SetArrayField(TEXT("changes"), ChangesArray);
 
-    const FString PreviewSummary = FString::Printf(TEXT("Preview: would update transform for actor '%s'."), *TargetLabel);
+    const FString PreviewSummary = FString::Printf(TEXT("Preview: would update transform for actor '%s'."), *TargetActor->GetActorLabel());
     return FNexusToolResult::Ok(RootData, PreviewSummary);
 }
 

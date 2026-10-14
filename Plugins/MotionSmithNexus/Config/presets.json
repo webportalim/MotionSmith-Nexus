@@ -1,0 +1,92 @@
+[
+  {
+    "name": "Code Review",
+    "role": "Code Reviewer",
+    "description": "Read-only inspection of recent changes, logs, and dirty packages",
+    "prompt_template": "Perform a read-only code and log review for MotionSmith Nexus. Use get_recent_log_errors(level=\"all\", limit=50) to detect recent issues and get_dirty_packages(filter_prefix=\"/Game\") to inspect unsaved packages. Review recent changes against architectural invariants and report findings without modifying files.",
+    "allow_writes": false,
+    "include_context": true,
+    "include_errors": true
+  },
+  {
+    "name": "Fix Compile Errors",
+    "role": "Blueprint Specialist",
+    "description": "Detect, resolve, compile and verify Blueprint compilation errors",
+    "prompt_template": "Inspect and fix compile errors in Blueprints. Check get_recent_log_errors(level=\"error\", category=\"LogBlueprint\") and get_blueprint_summary for target graphs. Resolve connections, run compile_blueprint, and verify is_up_to_date == true and error_count == 0. Then save with save_assets(only_if_dirty=true).",
+    "allow_writes": true,
+    "include_context": true,
+    "include_errors": true
+  },
+  {
+    "name": "Analyze Blueprint",
+    "role": "Blueprint Architect",
+    "description": "Deep graph analysis of variables, functions, pins and dependencies",
+    "prompt_template": "Analyze the Blueprint graph architecture. Inspect get_blueprint_summary for variables, functions, and event graph connections. Use get_asset_references to check package dependencies. Verify memory status vs unsaved dirty packages without mutating the graph.",
+    "allow_writes": false,
+    "include_context": true,
+    "include_errors": false
+  },
+  {
+    "name": "Optimize Level",
+    "role": "Optimization Specialist",
+    "description": "Audit scene actors, lighting, and heavy assets for performance",
+    "prompt_template": "Audit current level performance and actors. Use list_level_actors(class_filter=..., limit=100) and search_assets(class_name=...) to find heavy assets. Inspect actor properties using get_actor_properties(actor=..., property_filter=...) and provide optimization recommendations.",
+    "allow_writes": false,
+    "include_context": true,
+    "include_errors": true
+  },
+  {
+    "name": "Animate Selection",
+    "role": "Sequencer Animator",
+    "description": "Keyframe selected actors in LevelSequence with channel readback",
+    "prompt_template": "Add transform keyframes to selected actor in the active LevelSequence. Use get_selection to find the target actor, bind_actor_to_sequence if needed, and set_keyframes with specified positions and interpolation=\"auto\". Verify via get_sequence_keys by inspecting channel values and cubic interpolation readback.",
+    "allow_writes": true,
+    "include_context": true,
+    "include_errors": false
+  },
+  {
+    "name": "Set Up Camera Shot",
+    "role": "Cinematographer",
+    "description": "Create CineCameraActor, bind to sequence, and add camera cuts",
+    "prompt_template": "Create and bind a CineCameraActor in LevelSequence. Use add_camera(camera_name=..., focal_length=35.0, bind_to_sequence=true) and add_camera_cut(binding=..., start_frame=0, end_frame=121). Verify camera cut section under root_tracks in get_sequence_summary, then save assets.",
+    "allow_writes": true,
+    "include_context": true,
+    "include_errors": false
+  },
+  {
+    "name": "Analyze Material & Shaders",
+    "role": "Material Specialist",
+    "description": "Inspect parameters, expression nodes, and root connections",
+    "prompt_template": "Inspect material and shader graph parameters. Call get_material_summary(asset_path=...) to analyze scalar/vector/texture/switch parameters, expression nodes, and connections to MaterialRoot. Check asset dependencies with get_asset_references.",
+    "allow_writes": false,
+    "include_context": true,
+    "include_errors": false
+  },
+  {
+    "name": "Inspect Niagara System",
+    "role": "VFX Specialist",
+    "description": "Check emitters, user parameters, and simulation scripts",
+    "prompt_template": "Inspect Niagara System and emitter health. Call get_niagara_summary(asset_path=...) to check emitter count, active emitters, user parameters, and system scripts. Check get_recent_log_errors(category=\"Niagara\") for simulation warnings.",
+    "allow_writes": false,
+    "include_context": true,
+    "include_errors": true
+  },
+  {
+    "name": "Stage Scene Actor",
+    "role": "Scene Staging Artist",
+    "description": "Spawn, configure transform/properties, and establish hierarchy",
+    "prompt_template": "Spawn, configure, and organize actors in the level. Use spawn_actor with class_path or asset_path, adjust properties via set_actor_property, set transform, and attach to parent using attach_actor(keep_world_transform=true). Verify details with get_actor_properties.",
+    "allow_writes": true,
+    "include_context": true,
+    "include_errors": false
+  },
+  {
+    "name": "Asset Refactor & Migration",
+    "role": "Asset Manager",
+    "description": "Safe reorganization, duplicate/rename with reference updates and save",
+    "prompt_template": "Organize and refactor assets. Search candidates with search_assets, verify referencers with get_asset_references, safely relocate using rename_asset or duplicate_asset, check get_dirty_packages, and save affected packages with save_assets.",
+    "allow_writes": true,
+    "include_context": true,
+    "include_errors": false
+  }
+]

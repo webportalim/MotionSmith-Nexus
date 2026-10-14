@@ -171,6 +171,7 @@ void SNexusPanel::Construct(const FArguments&)
             [ SNew(STextBlock).Text(FText::FromString(Label)).Font(Font(9))
                 .ColorAndOpacity_Lambda([this, Target]() { return DetailsPage == Target ? Gold : Muted; }) ];
     };
+    InitializePresets();
     ChildSlot
     [
         SNew(SBorder).BorderImage(&BackgroundBrush).Padding(12).Clipping(EWidgetClipping::ClipToBounds)
@@ -273,6 +274,71 @@ void SNexusPanel::Construct(const FArguments&)
                         SNew(SBorder).BorderImage(&CardBrush).Padding(10)
                         [
                             SNew(SVerticalBox)
+                            + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
+                            [
+                                SNew(SHorizontalBox)
+                                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 6, 0)
+                                [
+                                    SNew(STextBlock).Text(FText::FromString(TEXT("Preset:"))).Font(Font(9)).ColorAndOpacity(Muted)
+                                ]
+                                + SHorizontalBox::Slot().FillWidth(1.0f)
+                                [
+                                    SAssignNew(PresetBox, SComboBox<TSharedPtr<FNexusPreset>>)
+                                    .OptionsSource(&Presets)
+                                    .ButtonStyle(&QuietButtonStyle)
+                                    .MaxListHeight(380)
+                                    .OnGenerateWidget_Lambda([](TSharedPtr<FNexusPreset> P) -> TSharedRef<SWidget>
+                                    {
+                                        if (!P) return SNullWidget::NullWidget;
+                                        return SNew(SBox).WidthOverride(320)
+                                            [
+                                                SNew(SVerticalBox)
+                                                + SVerticalBox::Slot().AutoHeight().Padding(6, 4)
+                                                [
+                                                    SNew(STextBlock).Text(FText::FromString(P->Name)).Font(Font(9, true)).ColorAndOpacity(Text)
+                                                ]
+                                                + SVerticalBox::Slot().AutoHeight().Padding(6, 0, 6, 4)
+                                                [
+                                                    SNew(STextBlock).Text(FText::FromString(P->Role + TEXT(" · ") + P->Description))
+                                                        .Font(Font(8)).ColorAndOpacity(Muted).AutoWrapText(true)
+                                                ]
+                                            ];
+                                    })
+                                    .OnSelectionChanged_Lambda([this](TSharedPtr<FNexusPreset> P, ESelectInfo::Type)
+                                    {
+                                        if (!P) return;
+                                        SelectedPreset = P;
+                                        if (PromptBox)
+                                        {
+                                            PromptBox->SetText(FText::FromString(P->PromptTemplate));
+                                        }
+                                        // A preset may request Edit mode, but only for a provider that can write (ADR-003).
+                                        bAllowWrites = P->bAllowWrites && Selected && Selected->bAvailable && Selected->bCanWrite;
+                                        bIncludeContext = P->bIncludeContext;
+                                        bIncludeErrors = P->bIncludeErrors;
+                                        InvalidateContextPreview();
+                                    })
+                                    [
+                                        SNew(STextBlock).Font(Font(9, true)).ColorAndOpacity(SelectedPreset ? Gold : Text)
+                                            .Text_Lambda([this]() { return FText::FromString(SelectedPreset ? SelectedPreset->Name : TEXT("Select a preset...")); })
+                                    ]
+                                ]
+                                + SHorizontalBox::Slot().AutoWidth().Padding(6, 0, 0, 0)
+                                [
+                                    SNew(SButton).ButtonStyle(&QuietButtonStyle)
+                                    .IsEnabled_Lambda([this]() { return SelectedPreset != nullptr; })
+                                    .ToolTipText(FText::FromString(TEXT("Clear selected preset")))
+                                    .OnClicked_Lambda([this]()
+                                    {
+                                        SelectedPreset = nullptr;
+                                        if (PresetBox) PresetBox->ClearSelection();
+                                        return FReply::Handled();
+                                    })
+                                    [
+                                        SNew(STextBlock).Text(FText::FromString(TEXT("✕"))).Font(Font(8)).ColorAndOpacity(Muted)
+                                    ]
+                                ]
+                            ]
                             + SVerticalBox::Slot().AutoHeight()
                             [ SNew(SBox).MinDesiredHeight(60).MaxDesiredHeight(110)
                                 [ SAssignNew(PromptBox, SMultiLineEditableTextBox).Style(&ComposerStyle).AutoWrapText(true)
@@ -294,7 +360,7 @@ void SNexusPanel::Construct(const FArguments&)
                                     .OnCheckStateChanged_Lambda([this](ECheckBoxState S) { bAllowWrites = S == ECheckBoxState::Checked; })
                                     .ToolTipText_Lambda([this]() { return FText::FromString(Selected && Selected->Transport == TEXT("claude")
                                         ? TEXT("Editor changes require approval. File editing is disabled.")
-                                        : TEXT("Codex can edit workspace files. Editor changes require approval.")); })
+                                        : TEXT("Can edit workspace files. Editor changes require approval.")); })
                                     [ SNew(STextBlock).Text(FText::FromString(TEXT("Allow edits"))).Font(Font(9))
                                         .ColorAndOpacity_Lambda([this]() { return bAllowWrites ? Gold : Muted; }) ] ]
                                 + SWrapBox::Slot().Padding(0, 0, 0, 6)[ DetailButton(TEXT("Preview context"), TEXT("Context")) ] ]
@@ -1503,8 +1569,8 @@ void SNexusPanel::RebuildTranscript()
             const int32 End = Line.Find(TEXT("] "));
             const FString Candidate = End != INDEX_NONE ? Line.Mid(1, End - 1) : FString();
             const bool bProvider = Candidate == TEXT("codex") || Candidate == TEXT("claude") ||
-                Candidate == TEXT("antigravity") || Candidate.StartsWith(TEXT("browser.")) ||
-                Candidate.StartsWith(TEXT("external.")) ||
+                Candidate == TEXT("gemini") || Candidate == TEXT("antigravity") ||
+                Candidate.StartsWith(TEXT("browser.")) || Candidate.StartsWith(TEXT("external.")) ||
                 Providers.ContainsByPredicate([&Candidate](const auto& P) { return P->Id == Candidate; });
             if (End != INDEX_NONE && bProvider)
             {
@@ -1571,3 +1637,102 @@ void SNexusPanel::RebuildTranscript()
     }
     if (ChatScroll && bFollowLatest) ChatScroll->ScrollToEnd();
 }
+
+void SNexusPanel::InitializePresets()
+{
+    Presets.Reset();
+
+    auto AddPreset = [this](const FString& Name, const FString& Role, const FString& Desc, const FString& Prompt, bool bWrite, bool bCtx, bool bErr)
+    {
+        TSharedPtr<FNexusPreset> P = MakeShared<FNexusPreset>();
+        P->Name = Name;
+        P->Role = Role;
+        P->Description = Desc;
+        P->PromptTemplate = Prompt;
+        P->bAllowWrites = bWrite;
+        P->bIncludeContext = bCtx;
+        P->bIncludeErrors = bErr;
+        Presets.Add(P);
+    };
+
+    AddPreset(
+        TEXT("Code Review"),
+        TEXT("Code Reviewer"),
+        TEXT("Read-only inspection of recent changes, logs, and dirty packages"),
+        TEXT("Perform a read-only code and log review for MotionSmith Nexus. Use get_recent_log_errors(level=\"all\", limit=50) to detect recent issues and get_dirty_packages(filter_prefix=\"/Game\") to inspect unsaved packages. Review recent changes against architectural invariants and report findings without modifying files."),
+        false, true, true
+    );
+
+    AddPreset(
+        TEXT("Fix Compile Errors"),
+        TEXT("Blueprint Specialist"),
+        TEXT("Detect, resolve, compile and verify Blueprint compilation errors"),
+        TEXT("Inspect and fix compile errors in Blueprints. Check get_recent_log_errors(level=\"error\", category=\"LogBlueprint\") and get_blueprint_summary for target graphs. Resolve connections, run compile_blueprint, and verify is_up_to_date == true and error_count == 0. Then save with save_assets(only_if_dirty=true)."),
+        true, true, true
+    );
+
+    AddPreset(
+        TEXT("Analyze Blueprint"),
+        TEXT("Blueprint Architect"),
+        TEXT("Deep graph analysis of variables, functions, pins and dependencies"),
+        TEXT("Analyze the Blueprint graph architecture. Inspect get_blueprint_summary for variables, functions, and event graph connections. Use get_asset_references to check package dependencies. Verify memory status vs unsaved dirty packages without mutating the graph."),
+        false, true, false
+    );
+
+    AddPreset(
+        TEXT("Optimize Level"),
+        TEXT("Optimization Specialist"),
+        TEXT("Audit scene actors, lighting, and heavy assets for performance"),
+        TEXT("Audit current level performance and actors. Use list_level_actors(class_filter=..., limit=100) and search_assets(class_name=...) to find heavy assets. Inspect actor properties using get_actor_properties(actor=..., property_filter=...) and provide optimization recommendations."),
+        false, true, true
+    );
+
+    AddPreset(
+        TEXT("Animate Selection"),
+        TEXT("Sequencer Animator"),
+        TEXT("Keyframe selected actors in LevelSequence with channel readback"),
+        TEXT("Add transform keyframes to selected actor in the active LevelSequence. Use get_selection to find the target actor, bind_actor_to_sequence if needed, and set_keyframes with specified positions and interpolation=\"auto\". Verify via get_sequence_keys by inspecting channel values and cubic interpolation readback."),
+        true, true, false
+    );
+
+    AddPreset(
+        TEXT("Set Up Camera Shot"),
+        TEXT("Cinematographer"),
+        TEXT("Create CineCameraActor, bind to sequence, and add camera cuts"),
+        TEXT("Create and bind a CineCameraActor in LevelSequence. Use add_camera(camera_name=..., focal_length=35.0, bind_to_sequence=true) and add_camera_cut(binding=..., start_frame=0, end_frame=121). Verify camera cut section under root_tracks in get_sequence_summary, then save assets."),
+        true, true, false
+    );
+
+    AddPreset(
+        TEXT("Analyze Material & Shaders"),
+        TEXT("Material Specialist"),
+        TEXT("Inspect parameters, expression nodes, and root connections"),
+        TEXT("Inspect material and shader graph parameters. Call get_material_summary(asset_path=...) to analyze scalar/vector/texture/switch parameters, expression nodes, and connections to MaterialRoot. Check asset dependencies with get_asset_references."),
+        false, true, false
+    );
+
+    AddPreset(
+        TEXT("Inspect Niagara System"),
+        TEXT("VFX Specialist"),
+        TEXT("Check emitters, user parameters, and simulation scripts"),
+        TEXT("Inspect Niagara System and emitter health. Call get_niagara_summary(asset_path=...) to check emitter count, active emitters, user parameters, and system scripts. Check get_recent_log_errors(category=\"Niagara\") for simulation warnings."),
+        false, true, true
+    );
+
+    AddPreset(
+        TEXT("Stage Scene Actor"),
+        TEXT("Scene Staging Artist"),
+        TEXT("Spawn, configure transform/properties, and establish hierarchy"),
+        TEXT("Spawn, configure, and organize actors in the level. Use spawn_actor with class_path or asset_path, adjust properties via set_actor_property, set transform, and attach to parent using attach_actor(keep_world_transform=true). Verify details with get_actor_properties."),
+        true, true, false
+    );
+
+    AddPreset(
+        TEXT("Asset Refactor & Migration"),
+        TEXT("Asset Manager"),
+        TEXT("Safe reorganization, duplicate/rename with reference updates and save"),
+        TEXT("Organize and refactor assets. Search candidates with search_assets, verify referencers with get_asset_references, safely relocate using rename_asset or duplicate_asset, check get_dirty_packages, and save affected packages with save_assets."),
+        true, true, false
+    );
+}
+

@@ -49,7 +49,7 @@ Ayrıntılar: [FEATURES.md](FEATURES.md)
 | F17 | Permission System | 1 → 2 | 🟡 — T01 hedef ayrımı canlı doğrulandı; T05/T06 kabulü bekliyor |
 | F18 | Diff Preview | 2 | ⬜ |
 | F19 | Rollback & Git | 4 | ⬜ |
-| F20 | Prompt Presets | 3 | ⬜ |
+| F20 | Prompt Presets | 3 | ✅ — T15 10 hazır preset, panel ComboBox seçicisi ve JSON yapılandırması canlı doğrulandı |
 
 ## Sıradaki işler
 **Son kullanıcı kabulü:** Panel T05 ve Codex resume izin regresyonu testi başarılı bildirildi; commit/yedek onaylandı. T06'nın Claude Code ve bütün senaryo kapsamı açık; Phase 1/2 henüz kapanmadı.

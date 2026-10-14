@@ -27,7 +27,7 @@ def write_json(path, value):
 class NexusState:
     def __init__(self, config, state_dir, runner=run_cli):
         self.providers = {p["id"]: p for p in config["providers"] if p.get("enabled", True)}
-        if any(p["transport"] not in {"codex", "claude", "relay"} for p in self.providers.values()):
+        if any(p["transport"] not in {"codex", "claude", "gemini", "relay"} for p in self.providers.values()):
             raise ValueError("Unknown provider transport")
         self.directory = Path(state_dir)
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -257,7 +257,7 @@ class NexusState:
             if not details["last_error"]:
                 details["last_error"] = errors.get(provider["id"], "")
             result.append({"id": provider["id"], "label": provider.get("label", provider["id"]),
-                           "transport": provider["transport"], "can_write": provider["transport"] in {"codex", "claude"},
+                           "transport": provider["transport"], "can_write": provider["transport"] in {"codex", "claude", "gemini"},
                            "models": model_catalog(provider, refresh=refresh), "manual_model": relay, **details})
         return result
 
@@ -301,7 +301,7 @@ class NexusState:
                 if identifier not in self.providers:
                     raise ValueError("Unknown provider: " + identifier)
                 validated[identifier] = validate_model(self.providers[identifier], selections.get(identifier, {}))
-                if mode == "workspace-write" and self.providers[identifier]["transport"] not in {"codex", "claude"}:
+                if mode == "workspace-write" and self.providers[identifier]["transport"] not in {"codex", "claude", "gemini"}:
                     raise ValueError("Only native providers support workspace-write")
                 key = self._session_key(conversation, workspace, identifier)
                 if any(j["session_key"] == key for j in active):

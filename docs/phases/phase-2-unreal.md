@@ -43,7 +43,7 @@
 - [x] İşlem sonrası save + readback doğrulaması — *✅ T03 canlı doğrulandı (2026-10-12): save_assets, get_dirty_packages, get_recent_log_errors ve Sequencer key readback PASS. Runner 26 PASS / 0 FAIL / 4 Blueprint SKIP; Blueprint kabulü T04 varlığı bekliyor.*
 
 ## 2.6 Provider
-- [ ] Gemini CLI native adapter (hesap tabanlı giriş, ADR-001'e uygun)
+- [x] Gemini CLI native adapter (hesap tabanlı giriş, ADR-001'e uygun) — *✅ T08 tamamlandı (2026-10-13): agy.exe/gemini.exe discovery, Google hesap oturumu doğrulaması, stream-json olay normalizasyonu, MCP Nexus entegrasyonu, 50/50 bridge testi PASS, UE 5.8 UBT derlemesi başarılı.*
 
 ## Bulgular
 - **2026-10-12 — T10 son kabul:** search_assets sınıf paketini gerçek UClass üzerinden çözüyor; NiagaraSystem artık mevcut motor assetini buluyor. 39 bridge testi OK, uyarısız UE 5.8 compile/link, E2E 24/24, tüm-araç runner 33/33 PASS (0 FAIL/0 SKIP). Material Instance parent/override ve bağımsız Niagara Emitter ayrıca canlı PASS. Önceki Niagara SKIP giderildi; T10 kapandı. T05–T09 ve gerçek AI/görsel kabul bu testlerle kapanmaz.

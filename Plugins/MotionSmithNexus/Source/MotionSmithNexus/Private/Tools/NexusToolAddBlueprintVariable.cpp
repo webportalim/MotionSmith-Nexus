@@ -8,7 +8,7 @@
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 
-static FString BlueprintStatusToString(EBlueprintStatus Status)
+static FString BlueprintVariableStatusToString(EBlueprintStatus Status)
 {
     switch (Status)
     {
@@ -240,7 +240,7 @@ FNexusToolResult FNexusToolAddBlueprintVariable::Execute(const TSharedPtr<FJsonO
     FKismetEditorUtilities::CompileBlueprint(BP);
     BP->MarkPackageDirty();
 
-    const FString StatusStr = BlueprintStatusToString(BP->Status);
+    const FString StatusStr = BlueprintVariableStatusToString(BP->Status);
 
     TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("blueprint"), BP->GetName());

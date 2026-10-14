@@ -43,6 +43,17 @@ struct FNexusConversation
     FString Id, Title, Subtitle;
 };
 
+struct FNexusPreset
+{
+    FString Name;
+    FString Role;
+    FString Description;
+    FString PromptTemplate;
+    bool bAllowWrites = false;
+    bool bIncludeContext = true;
+    bool bIncludeErrors = false;
+};
+
 struct FNexusPendingApproval
 {
     FString Id;
@@ -93,11 +104,15 @@ private:
     void OnProviders(bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error);
     void OnSubmitted(bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error);
     void OnPolled(const FString& Id, bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error);
+    void InitializePresets();
 
     TSharedPtr<FNexusBridgeClient> Bridge;
     TArray<TSharedPtr<FNexusProvider>> Providers;
     TSharedPtr<FNexusProvider> Selected;
     TSharedPtr<SComboBox<TSharedPtr<FNexusProvider>>> ProviderBox;
+    TArray<TSharedPtr<FNexusPreset>> Presets;
+    TSharedPtr<FNexusPreset> SelectedPreset;
+    TSharedPtr<SComboBox<TSharedPtr<FNexusPreset>>> PresetBox;
     TSharedPtr<SMultiLineEditableTextBox> PromptBox;
     TSharedPtr<SScrollBox> ChatScroll;
     TSharedPtr<SVerticalBox> MessageList;

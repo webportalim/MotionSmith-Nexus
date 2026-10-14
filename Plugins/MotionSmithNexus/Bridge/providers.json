@@ -18,6 +18,13 @@
       "enabled": true
     },
     {
+      "id": "gemini",
+      "label": "Gemini CLI",
+      "transport": "gemini",
+      "executable": "",
+      "enabled": true
+    },
+    {
       "id": "browser.chatgpt",
       "label": "ChatGPT Browser",
       "transport": "relay",

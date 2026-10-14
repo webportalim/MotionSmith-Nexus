@@ -16,7 +16,7 @@ from unittest.mock import patch
 from connector import NexusRelayClient
 from editor_channel import EditorToolQueue
 from mcp_server import NexusMCPServer
-from providers import account_environment, build_command, decode_event, run_cli, verify_account, connection_details, connection_error, codex_model_catalog, locate_executable
+from providers import account_environment, build_command, decode_event, run_cli, verify_account, connection_details, connection_error, codex_model_catalog, gemini_model_catalog, ensure_gemini_mcp, locate_executable
 from server import NexusServer, StateDirectoryLock
 from state import NexusState
 
@@ -24,6 +24,7 @@ CONFIG = {
     "providers": [
         {"id": "codex", "transport": "codex"},
         {"id": "claude", "transport": "claude"},
+        {"id": "gemini", "transport": "gemini"},
         {"id": "browser.custom", "transport": "relay"},
     ],
     "max_workers": 2,
@@ -35,6 +36,9 @@ class BridgeTests(unittest.TestCase):
         catalog_probe = patch("providers.codex_model_catalog", return_value=[])
         catalog_probe.start()
         self.addCleanup(catalog_probe.stop)
+        gemini_probe = patch("providers.gemini_model_catalog", return_value=[])
+        gemini_probe.start()
+        self.addCleanup(gemini_probe.stop)
         test_root = Path(__file__).resolve().parents[1] / "Saved/BridgeTests"
         test_root.mkdir(parents=True, exist_ok=True)
         self.directory = tempfile.TemporaryDirectory(dir=test_root)
@@ -313,9 +317,9 @@ class BridgeTests(unittest.TestCase):
         with patch("state.connection_details", side_effect=probe) as mocked:
             self.state.descriptors()
             self.state.descriptors()
-            self.assertEqual(mocked.call_count, 2)
+            self.assertEqual(mocked.call_count, 3)
             self.state.descriptors(refresh=True)
-            self.assertEqual(mocked.call_count, 4)
+            self.assertEqual(mocked.call_count, 6)
         self.assertIn("usage limit", connection_error("rate_limit_exceeded 429"))
         self.assertIn("timed out", connection_error("timeout"))
 
@@ -828,6 +832,11 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(result["tools"][0]["type"], "tool_call")
         result = decode_event("claude", {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "two", "content": "ok"}]}})
         self.assertEqual(result["tools"][0]["type"], "tool_result")
+        gem_call = decode_event("gemini", {"event": "step_update", "step_update": {"step_index": 3, "state": "ACTIVE", "step_type": "tool", "tool_name": "get_selection", "tool_info": {}}})
+        self.assertEqual(gem_call["tools"][0]["type"], "tool_call")
+        self.assertEqual(gem_call["tools"][0]["name"], "get_selection")
+        gem_res = decode_event("gemini", {"event": "step_update", "step_update": {"step_index": 3, "state": "DONE", "step_type": "tool", "tool_name": "get_selection", "tool_info": {"result": "ok"}}})
+        self.assertEqual(gem_res["tools"][0]["type"], "tool_result")
 
     def test_claude_editor_write_mode_has_no_file_mutation_tools(self):
         self.release.set()
@@ -1154,6 +1163,140 @@ class BridgeTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+    def test_gemini_discovery_and_environment(self):
+        root = Path(self.directory.name) / "agy/bin"
+        root.mkdir(parents=True)
+        exe = root / "agy.exe"
+        exe.write_bytes(b"placeholder")
+        with patch.dict(os.environ, {"LOCALAPPDATA": self.directory.name}), \
+             patch("providers.shutil.which", return_value=None):
+            found = locate_executable({"transport": "gemini"})
+            self.assertEqual(found, str(exe))
+        # Account environment strips API keys
+        dirty = {"GEMINI_API_KEY": "secret-123", "GEMINI_MODEL": "pro", "GOOGLE_API_KEY": "google-secret", "PATH": "C:/bin"}
+        cleaned = account_environment(dirty)
+        self.assertNotIn("GEMINI_API_KEY", cleaned)
+        self.assertNotIn("GEMINI_MODEL", cleaned)
+        self.assertNotIn("GOOGLE_API_KEY", cleaned)
+        self.assertEqual(cleaned["PATH"], "C:/bin")
+
+    def test_gemini_account_status_and_verification(self):
+        from providers import account_status
+        # 1. Google account authenticated
+        with patch("providers.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout="gemini-3.8-flash-high\tGemini")):
+            self.assertEqual(account_status("gemini", "agy.exe", {}, self.directory.name), "google")
+            verify_account("gemini", "agy.exe", {}, self.directory.name)
+
+        # 2. API key rejected
+        with patch("providers.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout="API KEY in use for auth")):
+            self.assertEqual(account_status("gemini", "agy.exe", {}, self.directory.name), "api")
+            with self.assertRaisesRegex(RuntimeError, "Account login required"):
+                verify_account("gemini", "agy.exe", {}, self.directory.name)
+
+        # 3. Signed out rejected
+        with patch("providers.subprocess.run", return_value=SimpleNamespace(returncode=1, stdout="not logged in")):
+            self.assertEqual(account_status("gemini", "agy.exe", {}, self.directory.name), "signed_out")
+            with self.assertRaisesRegex(RuntimeError, "Account login required"):
+                verify_account("gemini", "agy.exe", {}, self.directory.name)
+
+    def test_gemini_command_building_and_mcp_config(self):
+        custom_dir = Path(self.directory.name) / "custom_gemini"
+        job = {
+            "mode": "read-only",
+            "model": "gemini-3.8-flash-high",
+            "effort": "high",
+            "editor_tools": ["get_selection", "list_level_actors"],
+            "state_dir": self.directory.name,
+        }
+        with patch("providers.ensure_gemini_mcp", side_effect=lambda args: ensure_gemini_mcp(args, config_dir=custom_dir)):
+            args = build_command({"transport": "gemini"}, "agy.exe", job, "session-gem-1")
+        self.assertIn("--output-format", args)
+        self.assertIn("stream-json", args)
+        self.assertIn("--disable-slash-commands", args)
+        self.assertIn("--mode", args)
+        self.assertIn("plan", args)
+        self.assertIn("--conversation", args)
+        self.assertIn("session-gem-1", args)
+        self.assertIn("--model", args)
+        self.assertIn("gemini-3.8-flash-high", args)
+        self.assertIn("--effort", args)
+        self.assertIn("high", args)
+        self.assertIn("--input-format", args)
+        self.assertIn("text", args)
+        self.assertNotIn("--print", args)
+        self.assertIn("--dangerously-skip-permissions", args)
+
+        # Verify MCP configuration written to mcp_config.json
+        mcp_cfg_file = custom_dir / "config/mcp_config.json"
+        self.assertTrue(mcp_cfg_file.exists())
+        data = json.loads(mcp_cfg_file.read_text(encoding="utf-8"))
+        self.assertIn("nexus", data["mcpServers"])
+        self.assertIn("mcp_server.py", " ".join(data["mcpServers"]["nexus"]["args"]))
+        self.assertIn("--read-only", data["mcpServers"]["nexus"]["args"])
+
+        # Test workspace-write mode
+        job_write = {"mode": "workspace-write"}
+        args_write = build_command({"transport": "gemini"}, "agy.exe", job_write, "")
+        self.assertIn("--mode", args_write)
+        self.assertIn("accept-edits", args_write)
+        self.assertIn("--dangerously-skip-permissions", args_write)
+
+    def test_gemini_decode_lifecycle_events(self):
+        init_ev = decode_event("gemini", {"event": "init", "conversation_id": "test-gemini-session"})
+        self.assertEqual(init_ev.get("session_id"), "test-gemini-session")
+
+        success_ev = decode_event("gemini", {"event": "result", "result": {
+            "status": "SUCCESS", "conversation_id": "test-gemini-session", "response": "Gemini response text"
+        }})
+        self.assertTrue(success_ev.get("complete"))
+        self.assertEqual(success_ev.get("text"), "Gemini response text")
+        self.assertEqual(success_ev.get("session_id"), "test-gemini-session")
+
+        error_ev = decode_event("gemini", {"event": "result", "result": {"status": "ERROR", "error": "Model quota exhausted"}})
+        self.assertEqual(error_ev.get("error"), "Model quota exhausted")
+
+        mcp_call = decode_event("gemini", {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 2,
+                "state": "ACTIVE",
+                "step_type": "tool",
+                "tool_name": "call_mcp_tool",
+                "tool_info": {
+                    "name": "call_mcp_tool",
+                    "parameters": {
+                        "ServerName": "nexus",
+                        "ToolName": "set_actor_transform",
+                        "Arguments": {"actor": "Nexus_TestCube"}
+                    }
+                }
+            }
+        })
+        self.assertEqual(mcp_call["tools"][0]["name"], "set_actor_transform")
+        self.assertEqual(mcp_call["tools"][0]["type"], "tool_call")
+
+    def test_gemini_real_stdio_with_fake_cli(self):
+        script = Path(self.directory.name) / "fake_gemini_cli.py"
+        script.write_text(
+            "import json,sys\n"
+            "sys.stdin.reconfigure(encoding='utf-8')\n"
+            "sys.stdout.reconfigure(encoding='utf-8')\n"
+            "prompt=sys.stdin.read().strip()\n"
+            "print(json.dumps({'event':'init','conversation_id':'gemini-sess-99'}),flush=True)\n"
+            "print(json.dumps({'event':'step_update','step_update':{'step_index':1,'state':'ACTIVE','step_type':'agent_response','text_delta':'Echo: ' + prompt}}),flush=True)\n"
+            "print(json.dumps({'event':'result','result':{'status':'SUCCESS','conversation_id':'gemini-sess-99','response':'Echo: ' + prompt}}),flush=True)\n",
+            encoding="utf-8",
+        )
+        job = {"prompt": "Hello Gemini CLI", "workspace": self.directory.name,
+               "mode": "read-only", "context": {}, "deadline": time.time() + 5}
+        events = []
+        with patch("providers.locate_executable", return_value=sys.executable), \
+             patch("providers.verify_account"), \
+             patch("providers.build_command", return_value=[sys.executable, str(script)]):
+            session = run_cli({"transport": "gemini"}, job, "", lambda kind, text: events.append((kind, text)), lambda: False)
+        self.assertEqual(session, "gemini-sess-99")
+        self.assertEqual(events, [("message", "Echo: Hello Gemini CLI")])
 
 
 if __name__ == "__main__":

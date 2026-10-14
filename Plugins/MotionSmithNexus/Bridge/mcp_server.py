@@ -238,7 +238,10 @@ class NexusMCPServer:
                 if summary:
                     parts.append(str(summary))
                 if data:
-                    parts.append(json.dumps(data, indent=2, ensure_ascii=False))
+                    formatted = json.dumps(data, indent=2, ensure_ascii=False)
+                    if len(formatted) > 4000:
+                        formatted = json.dumps(data, ensure_ascii=False, separators=(',', ':'))
+                    parts.append(formatted)
                 text = "\n\n".join(parts) if parts else "Tool execution succeeded."
                 self.send_response({
                     "jsonrpc": "2.0",

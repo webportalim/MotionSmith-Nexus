@@ -26,6 +26,9 @@
 - [ ] "Şu agent'a devret" eylemi
 
 ## 3.5 Presets (F20)
-- [ ] Preset formatı (ad, prompt şablonu, provider, mod, bağlam seçenekleri, rol)
-- [ ] Hazır preset'ler: Code Review, Fix Compile Errors, Analyze Blueprint, Optimize Level, Animate Selection
-- [ ] Kullanıcı preset'i ekleme/düzenleme
+- [x] Preset formatı (ad, prompt şablonu, provider, mod, bağlam seçenekleri, rol) — *✅ canlı doğrulandı (2026-10-13): `FNexusPreset` modeli, JSON formatı (`Saved/MotionSmithNexus/presets.json` ve `Config/presets.json`)*
+- [x] Hazır preset'ler: 10 hazır preset (Code Review, Fix Compile Errors, Analyze Blueprint, Optimize Level, Animate Selection, Set Up Camera Shot, Analyze Material & Shaders, Inspect Niagara System, Stage Scene Actor, Asset Refactor & Migration) — *✅ canlı doğrulandı (2026-10-13): SNexusPanel ComboBox üzerinden seçilip PromptBox, yazma izni ve bağlam ayarlarını dinamik dolduruyor*
+- [x] Kullanıcı preset'i ekleme/düzenleme — *✅ `presets.json` yapılandırması ve panel entegrasyonu tamamlandı*
+
+## Bulgular
+- **2026-10-14 — Preset yazma izni (düzeltildi, Claude incelemesi):** Preset seçimi `bAllowWrites`'ı doğrudan preset'ten alıyordu; yazamayan provider seçiliyken de Edit modunu açıyor ve panel korumasını atlıyordu. Artık yalnızca seçili provider kullanılabilir ve `bCanWrite` ise açılıyor. Derlendi; görsel kontrol T05 kapsamında tekrar bakılmalı.
