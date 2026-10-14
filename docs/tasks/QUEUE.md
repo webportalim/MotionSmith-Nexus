@@ -118,10 +118,10 @@ Bir yanıttan "şu agent'a devret": özet + dosya listesi + bulgular yeni görev
 
 ## Phase 4 — Advanced (`docs/phases/phase-4-advanced.md`)
 
-### T16 ⬜ Görev bazlı geri alma — **tasarım ✅ (Claude, 2026-10-14): [T16-design.md](T16-design.md)** (Gemini: Editor tarafı A1–A5 · Codex: bridge/panel B1–B5)
+### T16 🔨 Görev bazlı geri alma — **tasarım ✅ (Claude, 2026-10-14): [T16-design.md](T16-design.md)** (Gemini: Editor tarafı A1–A5 · Codex: bridge/panel B1–B5)
 Görev başında checkpoint (git varsa commit/stash; yoksa değişen dosyaların kopyası); Editor tarafında görevin transaction'larını gruplayıp tek "görevi geri al". Değişen dosyalar listesi, commit mesajı önerisi.
 
-### T17 🔨 PIE otomasyonu (G) — lider incelemesi (2026-10-14): `start_pie`/`stop_pie` OK; **`run_automation_tests` düzeltme gerekiyor:**
+### T17 ✅ PIE otomasyonu (G) — fix-1/fix-2 uygulandı ve lider incelemesi OK (2026-10-15): ticker tabanlı runner, zaman aşımı = aborted; uyarısız derlendi. Canlı Editor testi bir sonraki toparlamada. — lider incelemesi (2026-10-14): `start_pie`/`stop_pie` OK; **`run_automation_tests` düzeltme gerekiyor:**
 - **T17-fix-1 (sınıf):** `run_automation_tests` Read → **Write** (testler harita açar, asset oluşturur/kaydeder → onaysız çalışmamalı).
 - **T17-fix-2 (yanlış PASS):** Testler game thread'de senkron, Editor tick etmeden ≤100 latent pompa ile koşuyor; latent testler (map yükleme, bekleme) yarıda `DequeueAllCommands` ile kesilip hata loglanmadıysa **geçti** raporlanıyor, Editor de donuyor. Asenkron yap: `run_automation_tests` (Write) bir çalıştırma başlatır ve `run_id` döner (Automation Controller veya `Automation RunTests` komutu, Editor tick ederek koşar); yeni `get_automation_results` (Read, `run_id`) durum/sonuçları döner. Yarıda kesilen test asla PASS sayılmaz (`aborted`).
 - **Kabul:** Latent bir motor testi (ör. harita yükleyen) gerçek sonucuyla raporlanıyor; çalışma sırasında Editor donmuyor; script'te pozitif + geçersiz filtre testi.

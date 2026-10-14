@@ -80,3 +80,11 @@ FNexusToolResult UndoTask(const FString& TaskId);
 1. **Gemini A1–A5** ve **Codex B1, B3, B5** paralel yapılabilir (dosyalar ayrık).
 2. Codex B1'deki `ExecuteToolAsync(..., TaskId, ...)` çağrısı, Gemini A1 gelene kadar derlenmez → Codex önce B3/B5 (yalnız Python) yapar, C++ kısmını (B1 son madde, B2, B4) Gemini A1 commit'inden **sonra** yapar.
 3. Lider kabulü: canlı Editor'de A5 + panelden bir Codex görevinin dosya + Editor değişikliklerinin tek tıkla geri alınması.
+
+---
+
+## Lider incelemesi — B3/B5/B1-Python (commit `a8d8d97`, 2026-10-15)
+Kabul: yol güvenliği (`..`, mutlak, `:`/ADS, link/junction reddi), görevden sonra değişen dosyayı atlama, yedek hash doğrulaması, atomik geri yazma, git ağacına dokunmama — sağlam. Testler OK.
+
+**B3-fix (Codex):** Git modunda `_candidates` **tüm takip edilen dosyaları** (binary `.uasset/.umap` dahil, `_text` kontrolü atlanarak) yedekliyor. Gerçek UE projesinde `Content/` git'te → 50 MB bütçesi hemen dolar ve her write job'ında dosya geri alma "kullanılamaz" olur; her job'da da gereksiz kopyalama yapılır. **Düzeltme:** git modunda da aday kümesi git'siz modla aynı kuralla sınırlansın (`Source/`, `Config/`, `Plugins/*/Source`, `*.ini`, `*.py` + metin dosyaları); `Content/` ve binary dosyalar hariç (Editor asset'leri A3 paket yedeğiyle korunur). Test: git'li workspace'te büyük takip edilen `.uasset` snapshot'ı devre dışı bırakmıyor.
+
