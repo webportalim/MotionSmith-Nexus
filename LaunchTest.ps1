@@ -60,6 +60,23 @@ if ($NoEditor) {
             $latest.LastWriteTimeUtc -gt [DateTimeOffset]::FromUnixTimeMilliseconds([int64]($script:nexusBridgeStartTime * 1000)).UtcDateTime)) {
             $body = [System.Net.Http.StringContent]::new("{}", [System.Text.Encoding]::UTF8, "application/json")
             try {
+                $nexusPairing = Get-Content -LiteralPath $nexusEndpointFile -Raw | ConvertFrom-Json
+                if ($nexusPairing.auth_version -eq 2) {
+                    if ($nexusPairing.editor_auth -ne "local-user") { throw "This bridge is owned by an Editor. Restart it from that Editor." }
+                    $nexusProjectKeyText = $PSScriptRoot.Replace('\', '/').TrimEnd('/').ToLowerInvariant()
+                    $nexusMd5 = [System.Security.Cryptography.MD5]::Create()
+                    try { $nexusProjectKey = [BitConverter]::ToString($nexusMd5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($nexusProjectKeyText))).Replace('-', '').ToLowerInvariant() }
+                    finally { $nexusMd5.Dispose() }
+                    $nexusEditorCredentialPath = Join-Path $env:LOCALAPPDATA "MotionSmithNexus\$nexusProjectKey\editor.token"
+                    $nexusEditorCredential = (Get-Content -LiteralPath $nexusEditorCredentialPath -Raw).Trim()
+                    $nexusSignatureText = "1|2|local-user|$($nexusPairing.url)|$($nexusPairing.token)"
+                    $nexusHmac = [System.Security.Cryptography.HMACSHA256]::new([System.Text.Encoding]::ASCII.GetBytes($nexusEditorCredential))
+                    try { $nexusSignature = [BitConverter]::ToString($nexusHmac.ComputeHash([System.Text.Encoding]::ASCII.GetBytes($nexusSignatureText))).Replace('-', '').ToLowerInvariant() }
+                    finally { $nexusHmac.Dispose() }
+                    if ($nexusSignature -cne $nexusPairing.editor_signature) { throw "Unverified Editor pairing; Editor credential was not sent." }
+                    $script:nexusBridgeUrl = $nexusPairing.url
+                    $nexusHttp.DefaultRequestHeaders.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new("Bearer", $nexusEditorCredential)
+                }
                 $response = $nexusHttp.PostAsync($script:nexusBridgeUrl + "/v1/shutdown", $body).GetAwaiter().GetResult()
                 try {
                     if (-not $response.IsSuccessStatusCode) { throw "Old bridge cannot stop through the authenticated endpoint. Stop its process manually and retry." }
@@ -70,10 +87,14 @@ if ($NoEditor) {
         }
         if (-not $running) {
             $bridgeScript = Join-Path $nexusPluginRoot "Bridge\server.py"
-            $bridge = Start-Process -FilePath $PythonPath -WorkingDirectory $nexusPluginRoot -WindowStyle Hidden -PassThru `
-                -ArgumentList @("-u", ('"' + $bridgeScript + '"'), "--state-dir", ('"' + $nexusStateDir + '"')) `
-                -RedirectStandardOutput (Join-Path $nexusStateDir "bridge.stdout.log") `
-                -RedirectStandardError (Join-Path $nexusStateDir "bridge.stderr.log")
+            $nexusPreviousEditorToken = $env:NEXUS_EDITOR_TOKEN
+            try {
+                $env:NEXUS_EDITOR_TOKEN = $null
+                $bridge = Start-Process -FilePath $PythonPath -WorkingDirectory $nexusPluginRoot -WindowStyle Hidden -PassThru `
+                    -ArgumentList @("-u", ('"' + $bridgeScript + '"'), "--state-dir", ('"' + $nexusStateDir + '"')) `
+                    -RedirectStandardOutput (Join-Path $nexusStateDir "bridge.stdout.log") `
+                    -RedirectStandardError (Join-Path $nexusStateDir "bridge.stderr.log")
+            } finally { $env:NEXUS_EDITOR_TOKEN = $nexusPreviousEditorToken }
             $deadline = [DateTime]::UtcNow.AddSeconds(20)
             while (-not (Test-NexusBridge)) {
                 if ($bridge.HasExited) { throw "Bridge stopped. See $nexusStateDir\bridge.stderr.log." }

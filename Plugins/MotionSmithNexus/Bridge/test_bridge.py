@@ -17,7 +17,7 @@ from connector import NexusRelayClient
 from editor_channel import EditorToolQueue
 from mcp_server import NexusMCPServer
 from providers import account_environment, build_command, decode_event, run_cli, verify_account, connection_details, connection_error, codex_model_catalog, gemini_model_catalog, ensure_gemini_mcp, locate_executable
-from server import NexusServer, StateDirectoryLock
+from server import NexusServer, StateDirectoryLock, create_editor_token, editor_token_path, pairing_signature
 from state import NexusState, CONTEXT_BUDGET_BYTES, context_size, trim_context
 
 CONFIG = {
@@ -32,6 +32,123 @@ CONFIG = {
 
 
 class BridgeTests(unittest.TestCase):
+    def test_editor_pairing_signature_detects_workspace_endpoint_tampering(self):
+        endpoint = {"protocol_version": 1, "auth_version": 2, "editor_auth": "memory", "url": "http://127.0.0.1:12345", "token": "c" * 43}
+        signature = pairing_signature(endpoint, "e" * 64)
+        self.assertEqual(len(signature), 64)
+        for key, value in (("url", "http://127.0.0.1:12346"), ("token", "x" * 43), ("editor_auth", "local-user"), ("auth_version", 1)):
+            self.assertNotEqual(pairing_signature({**endpoint, key: value}, "e" * 64), signature)
+        self.assertNotEqual(pairing_signature(endpoint, "wrong-key"), signature)
+
+    def test_client_cannot_approve_reject_impersonate_editor_or_shutdown(self):
+        client_token, editor_token = "c" * 43, "e" * 43
+        server = NexusServer(("127.0.0.1", 0), self.state, client_token, editor_token)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        def post(route, body, token):
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+            try:
+                connection.request("POST", route, json.dumps(body), {
+                    "Authorization": "Bearer " + token, "Content-Type": "application/json"})
+                response = connection.getresponse()
+                return response.status, json.loads(response.read())
+            finally:
+                connection.close()
+        try:
+            catalog = {"tools": [{"name": "write", "class": "write", "description": "write", "input_schema": {"type": "object"}}]}
+            privileged = [("/v1/editor/catalog", {"editor_id": "editor", "catalog": catalog}),
+                ("/v1/editor/poll", {"editor_id": "editor"}),
+                ("/v1/editor/reply", {}), ("/v1/editor/calls/unknown/approve", {}),
+                ("/v1/editor/calls/unknown/reject", {}), ("/v1/shutdown", {})]
+            for route, body in privileged:
+                self.assertEqual(post(route, body, client_token)[0], 403, route)
+            self.assertFalse(self.state.editor_channel.is_connected())
+            self.assertEqual(post(*privileged[0], editor_token)[0], 200)
+            call = post("/v1/editor/calls", {"tool": "write", "arguments": {}}, client_token)[1]
+            self.assertEqual(call["status"], "waiting_approval")
+            self.assertEqual(post("/v1/editor/calls/" + call["id"] + "/approve", {}, client_token)[0], 403)
+            self.assertIsNone(post("/v1/editor/poll", {"editor_id": "editor"}, editor_token)[1]["call"])
+            self.assertEqual(post("/v1/editor/calls/" + call["id"] + "/approve", {}, editor_token)[0], 200)
+            claimed = post("/v1/editor/poll", {"editor_id": "editor"}, editor_token)[1]["call"]
+            reply = {"id": call["id"], "editor_id": "editor", "lease": claimed["lease"], "result": {"success": True}}
+            self.assertEqual(post("/v1/editor/reply", reply, client_token)[0], 403)
+            self.assertEqual(post("/v1/editor/reply", reply, editor_token)[0], 200)
+            rejected = post("/v1/editor/calls", {"tool": "write", "arguments": {}}, client_token)[1]
+            self.assertEqual(post("/v1/editor/calls/" + rejected["id"] + "/reject", {}, editor_token)[0], 200)
+            self.assertEqual(post("/v1/shutdown", {}, editor_token)[0], 200)
+            thread.join(timeout=2)
+            self.assertFalse(thread.is_alive())
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_editor_credentials_are_memory_only_or_outside_workspace_and_scrubbed(self):
+        state_dir = Path(self.directory.name) / "project/Saved/MotionSmithNexus"
+        state_dir.mkdir(parents=True)
+        local = Path(self.directory.name) / "local"
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(local), "NEXUS_EDITOR_TOKEN": "e" * 43}):
+            token, source = create_editor_token(state_dir)
+            self.assertEqual((token, source), ("e" * 43, "memory"))
+            self.assertNotIn("NEXUS_EDITOR_TOKEN", os.environ)
+            self.assertFalse(editor_token_path(state_dir).exists())
+            token, source = create_editor_token(state_dir)
+            path = editor_token_path(state_dir)
+            self.assertEqual(source, "local-user")
+            self.assertFalse(path.is_relative_to(state_dir.parent.parent))
+            self.assertEqual(path.read_text(encoding="utf-8"), token)
+            self.assertFalse(any(state_dir.iterdir()))
+        self.assertNotIn("NEXUS_EDITOR_TOKEN", account_environment({"NEXUS_EDITOR_TOKEN": "secret"}))
+        self.assertNotIn("nexus_editor_token", account_environment({"nexus_editor_token": "secret"}))
+
+    def test_gemini_native_is_unavailable_and_cannot_submit_jobs_in_either_mode(self):
+        details = {"available": True, "installed": True, "version": "test", "account_kind": "google", "last_error": "", "status": "ready"}
+        with patch("state.connection_details", return_value=details):
+            descriptor = next(p for p in self.state.descriptors() if p["id"] == "gemini")
+        self.assertFalse(descriptor["can_write"])
+        self.assertFalse(descriptor["available"])
+        for mode in ("read-only", "workspace-write"):
+            with self.assertRaisesRegex(ValueError, "Gemini native execution is disabled"):
+                self.state.submit(self.request(["gemini"], mode=mode))
+        self.assertEqual(self.state.jobs, {})
+
+    def test_gemini_mcp_invalid_config_is_preserved_and_default_never_writes_global(self):
+        base = Path(self.directory.name) / "isolated"
+        config = base / "config/mcp_config.json"
+        config.parent.mkdir(parents=True)
+        for original in (b'{ // user comments\n "mcpServers": {} }', b'[]', b'{"mcpServers":[]}'):
+            config.write_bytes(original)
+            with self.assertRaisesRegex(ValueError, "file left unchanged"):
+                ensure_gemini_mcp(["mcp_server.py"], config_dir=base)
+            self.assertEqual(config.read_bytes(), original)
+            self.assertFalse(config.with_name(config.name + ".nexus-backup").exists())
+        with patch("providers.Path.home") as home:
+            with self.assertRaisesRegex(RuntimeError, "global Gemini configuration is disabled"):
+                ensure_gemini_mcp(["mcp_server.py"])
+            home.assert_not_called()
+
+    def test_gemini_mcp_preserves_other_servers_and_first_backup_with_atomic_replace(self):
+        base = Path(self.directory.name) / "isolated"
+        config = base / "config/mcp_config.json"
+        config.parent.mkdir(parents=True)
+        original = b'{"setting":42,"mcpServers":{"other":{"command":"keep.exe"}}}'
+        config.write_bytes(original)
+        with patch("providers.os.replace", wraps=os.replace) as replace:
+            ensure_gemini_mcp(["mcp_server.py"], config_dir=base)
+            replace.assert_called_once()
+        data = json.loads(config.read_text(encoding="utf-8"))
+        self.assertEqual(data["setting"], 42)
+        self.assertEqual(data["mcpServers"]["other"], {"command": "keep.exe"})
+        self.assertEqual(config.with_name(config.name + ".nexus-backup").read_bytes(), original)
+        ensure_gemini_mcp(["updated.py"], config_dir=base)
+        self.assertEqual(config.with_name(config.name + ".nexus-backup").read_bytes(), original)
+        saved = config.read_bytes()
+        with patch("providers.os.replace", side_effect=OSError("write failed")):
+            with self.assertRaises(OSError):
+                ensure_gemini_mcp(["failed.py"], config_dir=base)
+        self.assertEqual(config.read_bytes(), saved)
+        self.assertFalse(config.with_suffix(".json.tmp").exists())
+
     def test_context_budget_keeps_unicode_references_and_does_not_mutate_input(self):
         attachment = {"kind": "asset", "label": "Küp", "path": "/Game/Props/Küp.Küp"}
         context = {"attachments": [attachment], "output_log": [{"message": "錯誤🙂" * 20000}]}
@@ -514,7 +631,7 @@ class BridgeTests(unittest.TestCase):
             connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
             headers = {"Content-Type": "application/json"}
             if authorized:
-                headers["Authorization"] = "Bearer " + token
+                headers["Authorization"] = "Bearer " + server.editor_token
             connection.request("POST" if body is not None else "GET", route,
                                body=json.dumps(body) if body is not None else None, headers=headers)
             response = connection.getresponse()
@@ -978,7 +1095,7 @@ class BridgeTests(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            for auth, status in [("wrong", 401), ("shutdown-test", 200)]:
+            for auth, status in [("wrong", 401), ("shutdown-test", 403), (server.editor_token, 200)]:
                 conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
                 conn.request("POST", "/v1/shutdown", body="{}", headers={"Authorization": "Bearer " + auth, "Content-Type": "application/json"})
                 response = conn.getresponse()
@@ -1014,7 +1131,7 @@ class BridgeTests(unittest.TestCase):
         thread.start()
         def request(route, body=None):
             connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
-            headers = {"Content-Type": "application/json", "Authorization": "Bearer " + token}
+            headers = {"Content-Type": "application/json", "Authorization": "Bearer " + server.editor_token}
             connection.request("POST" if body is not None else "GET", route,
                                body=json.dumps(body) if body is not None else None, headers=headers)
             response = connection.getresponse()
@@ -1085,7 +1202,7 @@ class BridgeTests(unittest.TestCase):
         thread.start()
         def request(route, body=None):
             connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
-            headers = {"Content-Type": "application/json", "Authorization": "Bearer " + token}
+            headers = {"Content-Type": "application/json", "Authorization": "Bearer " + server.editor_token}
             connection.request("POST" if body is not None else "GET", route,
                                body=json.dumps(body) if body is not None else None, headers=headers)
             response = connection.getresponse()
@@ -1274,8 +1391,12 @@ class BridgeTests(unittest.TestCase):
             "editor_tools": ["get_selection", "list_level_actors"],
             "state_dir": self.directory.name,
         }
-        with patch("providers.ensure_gemini_mcp", side_effect=lambda args: ensure_gemini_mcp(args, config_dir=custom_dir)):
-            args = build_command({"transport": "gemini"}, "agy.exe", job, "session-gem-1")
+        with patch("providers.ensure_gemini_mcp") as configure:
+            with self.assertRaisesRegex(RuntimeError, "Gemini native execution is disabled"):
+                build_command({"transport": "gemini"}, "agy.exe", job, "session-gem-1")
+            configure.assert_not_called()
+        job["editor_tools"] = []
+        args = build_command({"transport": "gemini"}, "agy.exe", job, "session-gem-1")
         self.assertIn("--output-format", args)
         self.assertIn("stream-json", args)
         self.assertIn("--disable-slash-commands", args)
@@ -1290,22 +1411,17 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("--input-format", args)
         self.assertIn("text", args)
         self.assertNotIn("--print", args)
-        self.assertIn("--dangerously-skip-permissions", args)
+        self.assertNotIn("--dangerously-skip-permissions", args)
+        self.assertIn("--sandbox", args)
 
         # Verify MCP configuration written to mcp_config.json
         mcp_cfg_file = custom_dir / "config/mcp_config.json"
-        self.assertTrue(mcp_cfg_file.exists())
-        data = json.loads(mcp_cfg_file.read_text(encoding="utf-8"))
-        self.assertIn("nexus", data["mcpServers"])
-        self.assertIn("mcp_server.py", " ".join(data["mcpServers"]["nexus"]["args"]))
-        self.assertIn("--read-only", data["mcpServers"]["nexus"]["args"])
+        self.assertFalse(mcp_cfg_file.exists())
 
         # Test workspace-write mode
         job_write = {"mode": "workspace-write"}
-        args_write = build_command({"transport": "gemini"}, "agy.exe", job_write, "")
-        self.assertIn("--mode", args_write)
-        self.assertIn("accept-edits", args_write)
-        self.assertIn("--dangerously-skip-permissions", args_write)
+        with self.assertRaisesRegex(ValueError, "workspace-write is disabled"):
+            build_command({"transport": "gemini"}, "agy.exe", job_write, "")
 
     def test_gemini_decode_lifecycle_events(self):
         init_ev = decode_event("gemini", {"event": "init", "conversation_id": "test-gemini-session"})
@@ -1341,27 +1457,15 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(mcp_call["tools"][0]["name"], "set_actor_transform")
         self.assertEqual(mcp_call["tools"][0]["type"], "tool_call")
 
-    def test_gemini_real_stdio_with_fake_cli(self):
-        script = Path(self.directory.name) / "fake_gemini_cli.py"
-        script.write_text(
-            "import json,sys\n"
-            "sys.stdin.reconfigure(encoding='utf-8')\n"
-            "sys.stdout.reconfigure(encoding='utf-8')\n"
-            "prompt=sys.stdin.read().strip()\n"
-            "print(json.dumps({'event':'init','conversation_id':'gemini-sess-99'}),flush=True)\n"
-            "print(json.dumps({'event':'step_update','step_update':{'step_index':1,'state':'ACTIVE','step_type':'agent_response','text_delta':'Echo: ' + prompt}}),flush=True)\n"
-            "print(json.dumps({'event':'result','result':{'status':'SUCCESS','conversation_id':'gemini-sess-99','response':'Echo: ' + prompt}}),flush=True)\n",
-            encoding="utf-8",
-        )
+    def test_gemini_native_guard_prevents_process_start(self):
         job = {"prompt": "Hello Gemini CLI", "workspace": self.directory.name,
                "mode": "read-only", "context": {}, "deadline": time.time() + 5}
         events = []
-        with patch("providers.locate_executable", return_value=sys.executable), \
-             patch("providers.verify_account"), \
-             patch("providers.build_command", return_value=[sys.executable, str(script)]):
-            session = run_cli({"transport": "gemini"}, job, "", lambda kind, text: events.append((kind, text)), lambda: False)
-        self.assertEqual(session, "gemini-sess-99")
-        self.assertEqual(events, [("message", "Echo: Hello Gemini CLI")])
+        with patch("providers.subprocess.Popen") as process:
+            with self.assertRaisesRegex(RuntimeError, "Gemini native execution is disabled"):
+                run_cli({"transport": "gemini"}, job, "", lambda kind, text: events.append((kind, text)), lambda: False)
+            process.assert_not_called()
+        self.assertEqual(events, [])
 
 
 if __name__ == "__main__":

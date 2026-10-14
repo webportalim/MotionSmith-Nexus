@@ -12,6 +12,8 @@ import sys
 import threading
 import time
 
+GEMINI_NATIVE_DISABLED = "Gemini native execution is disabled until read-only tool restrictions and per-call configuration are verified. Use a read-only relay connector."
+
 
 def account_environment(source=None):
     env = dict(os.environ if source is None else source)
@@ -20,6 +22,7 @@ def account_environment(source=None):
     for key in list(env):
         if key.upper().startswith(blocked) or key.upper() in {
             "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "GEMINI_API_KEY",
+            "NEXUS_EDITOR_TOKEN",
         }:
             del env[key]
     return env
@@ -335,43 +338,30 @@ def connection_error(error):
 
 def ensure_gemini_mcp(mcp_args, config_dir=None):
     if config_dir is None:
-        profile = os.environ.get("USERPROFILE") or os.environ.get("HOME")
-        base = Path(profile) if profile else Path.home()
-        base = base / ".gemini"
-    else:
-        base = Path(config_dir)
+        raise RuntimeError("Automatic global Gemini configuration is disabled; an isolated config directory is required")
+    base = Path(config_dir)
     config_path = base / "config/mcp_config.json"
+    data = {}
+    if config_path.is_file():
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8"))
+        except (ValueError, UnicodeError) as error:
+            raise ValueError("Invalid Gemini MCP configuration; file left unchanged") from error
+    if not isinstance(data, dict) or not isinstance(data.get("mcpServers", {}), dict):
+        raise ValueError("Invalid Gemini MCP configuration; file left unchanged")
+    data.setdefault("mcpServers", {})["nexus"] = {
+        "command": sys.executable, "args": mcp_args, "disabled": False,
+    }
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    backup = config_path.with_name(config_path.name + ".nexus-backup")
+    if config_path.exists() and not backup.exists():
+        shutil.copy2(config_path, backup)
+    temporary = config_path.with_suffix(config_path.suffix + ".tmp")
     try:
-        data = {}
-        if config_path.is_file():
-            try:
-                data = json.loads(config_path.read_text(encoding="utf-8"))
-            except Exception:
-                data = {}
-        mcp_servers = data.setdefault("mcpServers", {})
-        mcp_servers["nexus"] = {
-            "command": sys.executable,
-            "args": mcp_args,
-            "disabled": False,
-        }
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-
-        # Sync tool schema files between antigravity/mcp/nexus and antigravity-cli/mcp/nexus
-        source_dir = base / "antigravity/mcp/nexus"
-        target_dir = base / "antigravity-cli/mcp/nexus"
-        if source_dir.is_dir():
-            target_dir.mkdir(parents=True, exist_ok=True)
-            for schema_file in source_dir.glob("*.json"):
-                target_file = target_dir / schema_file.name
-                try:
-                    src_text = schema_file.read_text(encoding="utf-8")
-                    if not target_file.exists() or target_file.read_text(encoding="utf-8") != src_text:
-                        target_file.write_text(src_text, encoding="utf-8")
-                except OSError:
-                    pass
-    except OSError:
-        pass
+        temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, config_path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def build_command(provider, executable, job, session_id, editor_tools=None):
@@ -385,15 +375,14 @@ def build_command(provider, executable, job, session_id, editor_tools=None):
         mcp_args += ["--state-dir", str(state_dir)]
 
     if provider["transport"] == "gemini":
+        if job.get("mode") != "read-only":
+            raise ValueError("Gemini workspace-write is disabled")
         if tools:
-            ensure_gemini_mcp(mcp_args)
+            raise RuntimeError(GEMINI_NATIVE_DISABLED)
         args = [
             executable, "--output-format", "stream-json", "--input-format", "text", "--disable-slash-commands",
         ]
-        if job.get("mode") == "workspace-write":
-            args += ["--mode", "accept-edits", "--dangerously-skip-permissions"]
-        else:
-            args += ["--mode", "plan", "--dangerously-skip-permissions"]
+        args += ["--mode", "plan", "--sandbox"]
         if session_id:
             args += ["--conversation", session_id]
         if job.get("model"):
@@ -551,6 +540,8 @@ def terminate_process(process):
 
 
 def run_cli(provider, job, session_id, emit, cancelled):
+    if provider["transport"] == "gemini":
+        raise RuntimeError(GEMINI_NATIVE_DISABLED)
     executable = locate_executable(provider)
     if not executable:
         raise RuntimeError("Native CLI executable not found. Configure Bridge/providers.local.json.")

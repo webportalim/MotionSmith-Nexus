@@ -14,7 +14,7 @@ public:
     void Get(const FString& Route, FNexusResponse Callback);
     void Post(const FString& Route, const TSharedRef<FJsonObject>& Body, FNexusResponse Callback);
     void Shutdown();
-    void Reset() { Url.Empty(); Token.Empty(); Shutdown(); }
+    void Reset() { Url.Empty(); Token.Empty(); EditorToken.Empty(); Shutdown(); }
     bool IsConfigured() const { return !Url.IsEmpty() && !Token.IsEmpty(); }
     FString GetPairingJson() const;
 
@@ -22,5 +22,6 @@ private:
     void Request(const FString& Verb, const FString& Route, const FString& Body, FNexusResponse Callback);
     FString Url;
     FString Token;
+    FString EditorToken;
     TArray<TSharedPtr<IHttpRequest, ESPMode::ThreadSafe>> Requests;
 };

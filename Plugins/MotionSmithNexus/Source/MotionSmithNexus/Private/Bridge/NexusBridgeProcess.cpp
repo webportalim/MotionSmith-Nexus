@@ -5,9 +5,32 @@
 #include "Misc/Paths.h"
 #include "Misc/DateTime.h"
 #include "Misc/FileHelper.h"
+#include "Misc/SecureHash.h"
+#include "HAL/PlatformMisc.h"
+#if PLATFORM_WINDOWS
+#include "Windows/WindowsHWrapper.h"
+#include <bcrypt.h>
+#endif
 
 namespace { TWeakPtr<FNexusBridgeProcess> NexusProcess; }
 TSharedPtr<FNexusBridgeProcess> FNexusBridgeProcess::Get() { return NexusProcess.Pin(); }
+
+FString FNexusBridgeProcess::GetEditorToken(bool bManual) const
+{
+    if (!bManual) return EditorToken;
+    FString Project = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
+    FPaths::NormalizeDirectoryName(Project);
+    Project = Project.ToLower();
+    const FTCHARToUTF8 Utf8(*Project);
+    const FString Key = FMD5::HashBytes(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length());
+    const FString Root = FPlatformMisc::GetEnvironmentVariable(TEXT("LOCALAPPDATA"));
+    if (Root.IsEmpty()) return FString();
+    FString Credential;
+    const FString Path = FPaths::Combine(Root, TEXT("MotionSmithNexus"), Key, TEXT("editor.token"));
+    if (FPaths::IsUnderDirectory(FPaths::ConvertRelativePathToFull(Path), Project)) return FString();
+    FFileHelper::LoadFileToString(Credential, *Path);
+    return Credential.TrimStartAndEnd();
+}
 
 void FNexusBridgeProcess::Start()
 {
@@ -213,7 +236,22 @@ void FNexusBridgeProcess::Launch()
 
     const FString Args = FString::Printf(TEXT("-u \"%s\" --state-dir \"%s\""), *Script, *State);
     const FString WorkingDirectory = FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir());
+    uint8 RandomBytes[32];
+#if PLATFORM_WINDOWS
+    if (BCryptGenRandom(nullptr, RandomBytes, sizeof(RandomBytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+#else
+    if (true)
+#endif
+    {
+        bFailed = true;
+        Status = TEXT("Secure Editor credential generation failed.");
+        return;
+    }
+    EditorToken = BytesToHex(RandomBytes, sizeof(RandomBytes));
+    const FString PreviousToken = FPlatformMisc::GetEnvironmentVariable(TEXT("NEXUS_EDITOR_TOKEN"));
+    FPlatformMisc::SetEnvironmentVar(TEXT("NEXUS_EDITOR_TOKEN"), *EditorToken);
     Child = FPlatformProcess::CreateProc(*Python, *Args, false, true, true, nullptr, 0, *WorkingDirectory, nullptr);
+    FPlatformMisc::SetEnvironmentVar(TEXT("NEXUS_EDITOR_TOKEN"), *PreviousToken);
     if (!Child.IsValid())
     {
         FString Err;

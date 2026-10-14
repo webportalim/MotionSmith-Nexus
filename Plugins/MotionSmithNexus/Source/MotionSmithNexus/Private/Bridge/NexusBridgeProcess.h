@@ -18,6 +18,7 @@ public:
     bool IsSwitching() const { return bSwitching; }
     FString GetStatus() const { return Status; }
     bool IsOnline() const { return Status == TEXT("BRIDGE ONLINE"); }
+    FString GetEditorToken(bool bManual) const;
 private:
     bool Tick(float);
     void Launch();
@@ -29,6 +30,7 @@ private:
     FProcHandle Child;
     FTSTicker::FDelegateHandle Ticker;
     FString Status = TEXT("Bridge starting...");
+    FString EditorToken;
     double NextCheck = 0, LaunchTime = 0;
     int32 Attempts = 0;
     bool bBusy = false, bStopped = true, bFailed = false, bReplacing = false;

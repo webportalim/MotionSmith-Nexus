@@ -80,6 +80,13 @@ Format: **Bağlam → Karar → Sonuç**. Durum: `Kabul` · `Önerildi` · `Değ
 
 ---
 
+### ADR-009 — Gemini native izin ve yazma politikası · Kabul (2026-10-14)
+**Bağlam:** T21 S2 incelemesinde Gemini/agy komutlarının her modda `--dangerously-skip-permissions` kullandığı saptandı. Kurulu agy yardımında tool allowlist/exclude ve çağrıya özel MCP config desteği yok; `--sandbox` yalnız terminal kısıtlarını tarif ediyor. `plan` modunun dosya/shell yazmalarını engellediği kanıtlanmadı. Global MCP config'e otomatik yazmak kullanıcı yapılandırmasını değiştiriyor (S3).
+**Karar:** Gemini için `can_write=false`; `workspace-write` reddedilir. İzin davranışı ve izole çağrı yapılandırması doğrulanana kadar native Gemini işleri read-only dahil başlatılmaz. `--dangerously-skip-permissions` kaldırılır; hazırlanan read-only komut yalnız `--mode plan --sandbox` taşır, ancak bu bayraklar güvenlik kanıtı sayılmaz. Global `~/.gemini/config/mcp_config.json` otomatik güncellenmez. Harici Gemini/Antigravity connector'ları ADR-005 kapsamındaki read-only relay akışını kullanabilir.
+**Sonuç:** Codex sandbox ve Claude kısıtlı tool listesi korunur. Native Gemini'yi yeniden açmak için gerçek kurulu CLI'da dosya oluşturma ve komut çalıştırma retleri kullanıcı tarafından doğrulanmalı, MCP config'in yalnız çağrıya ait olduğu kanıtlanmalıdır. Relay, harici agent'ın dosya izinlerini garanti etmez; Nexus Editor write tool'ları yalnız Editor kimliğiyle verilen insan onayıyla yürütülür.
+
+---
+
 ## Kapsam dışı / Ertelenenler
 
 | Özellik | Neden | Yeniden değerlendirme |

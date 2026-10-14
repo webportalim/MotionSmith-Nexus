@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -15,6 +17,38 @@ from urllib.parse import parse_qs, urlsplit, unquote
 from state import NexusState, write_json
 
 MAX_BODY = 256 * 1024
+
+
+def pairing_signature(endpoint, editor_token):
+    message = "|".join(str(endpoint[key]) for key in ("protocol_version", "auth_version", "editor_auth", "url", "token"))
+    return hmac.new(editor_token.encode("ascii"), message.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+def editor_token_path(directory):
+    project = str(Path(directory).resolve().parent.parent).replace("\\", "/").rstrip("/").lower()
+    key = hashlib.md5(project.encode("utf-8")).hexdigest()
+    root = os.environ.get("LOCALAPPDATA")
+    if not root:
+        raise RuntimeError("LOCALAPPDATA is required for manual Editor authentication")
+    path = Path(root) / "MotionSmithNexus" / key / "editor.token"
+    if path.resolve().is_relative_to(Path(directory).resolve().parent.parent):
+        raise RuntimeError("Editor credentials must be outside the workspace")
+    return path
+
+
+def create_editor_token(directory):
+    token = os.environ.pop("NEXUS_EDITOR_TOKEN", "")
+    if token:
+        if len(token) < 32 or len(token) > 128 or not all(c.isascii() and (c.isalnum() or c in "_-") for c in token):
+            raise ValueError("Invalid Editor credential")
+        return token, "memory"
+    token = secrets.token_urlsafe(32)
+    path = editor_token_path(directory)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(token, encoding="utf-8")
+    os.replace(temporary, path)
+    return token, "local-user"
 
 
 class StateDirectoryLock:
@@ -45,10 +79,14 @@ class StateDirectoryLock:
 class NexusServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, state, token):
+    def __init__(self, address, state, token, editor_token=None):
         super().__init__(address, NexusHandler)
         self.state = state
         self.token = token
+        self.editor_token = editor_token or secrets.token_urlsafe(32)
+        if self.editor_token == token:
+            self.server_close()
+            raise ValueError("Editor and client credentials must differ")
         self.start_time = time.time()
 
 
@@ -79,8 +117,17 @@ class NexusHandler(BaseHTTPRequestHandler):
             self._send(403, {"error": "Web page origins are not accepted"})
             return False
         auth = self.headers.get("Authorization", "")
-        if not secrets.compare_digest(auth.encode("utf-8"), ("Bearer " + self.server.token).encode("utf-8")):
+        is_editor = secrets.compare_digest(auth.encode("utf-8"), ("Bearer " + self.server.editor_token).encode("utf-8"))
+        is_client = secrets.compare_digest(auth.encode("utf-8"), ("Bearer " + self.server.token).encode("utf-8"))
+        if not is_editor and not is_client:
             self._send(401, {"error": "Pairing required"})
+            return False
+        path = urlsplit(self.path).path
+        editor_only = self.command == "POST" and (path in {
+            "/v1/shutdown", "/v1/editor/catalog", "/v1/editor/poll", "/v1/editor/reply",
+        } or (path.startswith("/v1/editor/calls/") and path.endswith(("/approve", "/reject"))))
+        if editor_only and not is_editor:
+            self._send(403, {"error": "Editor authorization required"})
             return False
         return True
 
@@ -90,7 +137,7 @@ class NexusHandler(BaseHTTPRequestHandler):
         parts = urlsplit(self.path)
         try:
             if parts.path == "/v1/health":
-                result = {"protocol_version": 1, "name": "MotionSmith Nexus", "start_time": getattr(self.server, "start_time", 0.0)}
+                result = {"protocol_version": 1, "auth_version": 2, "name": "MotionSmith Nexus", "start_time": getattr(self.server, "start_time", 0.0)}
             elif parts.path == "/v1/providers":
                 result = {"providers": self.server.state.descriptors(refresh=parse_qs(parts.query).get("refresh") == ["1"])}
             elif parts.path == "/v1/conversations":
@@ -232,11 +279,14 @@ def serve(args, directory):
     config = json.loads(config_path.read_text(encoding="utf-8"))
     if config.get("schema_version") != 1:
         raise ValueError("Unsupported provider configuration")
+    editor_token, editor_auth = create_editor_token(directory)
     state = NexusState(config, directory)
     token = secrets.token_urlsafe(32)
-    server = NexusServer(("127.0.0.1", args.port), state, token)
+    server = NexusServer(("127.0.0.1", args.port), state, token, editor_token)
     endpoint_path = directory / "bridge.json"
-    endpoint = {"protocol_version": 1, "url": f"http://127.0.0.1:{server.server_port}", "token": token}
+    endpoint = {"protocol_version": 1, "auth_version": 2, "editor_auth": editor_auth,
+                "url": f"http://127.0.0.1:{server.server_port}", "token": token}
+    endpoint["editor_signature"] = pairing_signature(endpoint, editor_token)
     write_json(endpoint_path, endpoint)
     stopped = threading.Event()
 

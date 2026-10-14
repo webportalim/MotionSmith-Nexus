@@ -45,6 +45,8 @@ Codex launches in non-interactive JSON mode with `forced_login_method="chatgpt"`
 
 Claude first requires `auth status --json` to report a logged-in `claude.ai` account. Nexus ignores user/project settings sources, forces the claude.ai login method, uses a strict Nexus MCP configuration when the Editor is connected, and exposes `Read,Glob,Grep` plus permitted Nexus tools in `dontAsk` mode. Editor write tools are included only in workspace-write mode and still wait for panel approval. Edit, Write and Bash are excluded. This is a tool restriction, not an OS sandbox. Managed CLI policies still apply.
 
+Native Gemini/agy execution is currently disabled in both modes until read-only tool restrictions and per-call MCP configuration are verified for the installed CLI. Gemini cannot request workspace-write. Browser/external read-only relays remain available. Nexus never automatically edits the global `~/.gemini/config/mcp_config.json`; the explicit-directory configuration helper rejects malformed JSON without changing it, preserves other servers, keeps the first backup, and replaces valid files atomically.
+
 API/gateway/cloud credential environment variables are removed from both child environments. Console/API/gateway authentication is rejected before inference. Nexus never edits credential files directly, auto-logs in, or bypasses sandbox/permission checks; each CLI manages its own account token refresh.
 
 For nonstandard native executable locations, copy `Bridge/providers.json` to `Bridge/providers.local.json`, set the corresponding `executable` to an absolute `.exe` path and restart the bridge. Do not add keys or tokens to this configuration.
@@ -84,6 +86,8 @@ External connectors are trusted local integrations. `read-only` for a relay mean
 `Bridge/connector.py` provides a reusable `NexusRelayClient` and a command-line client. An agent that can run local tools can use `--state-dir <HOST_PROJECT/Saved/MotionSmithNexus> --provider antigravity claim`, process the returned job, and use `reply --job <id> --text-file <answer.txt>`. Send `heartbeat` at least once per minute while connected. The client's identity persists under Saved; pairing tokens are never printed.
 
 The bridge binds only to loopback, validates Host and Origin, requires a random pairing token, limits payload sizes, and does not expose hosted inference endpoints. It does not offer remote/LAN access.
+
+Authentication version 2 separates client and Editor credentials. `Saved/MotionSmithNexus/bridge.json` and browser pairing contain only the client token. MCP/relay clients can submit calls and read results; approval/rejection, Editor registration/poll/reply, and bridge shutdown require the Editor token. Editor-launched bridges receive that token through a temporary `NEXUS_EDITOR_TOKEN` environment variable, keep it in memory, and strip it from CLI child environments. Pairing metadata is signed with HMAC-SHA256; the Editor verifies it before sending its credential, so editing the workspace pairing URL cannot redirect that credential. Manual launches (`Bridge/RunBridge.ps1` or `LaunchTest.ps1 -NoEditor`) keep the Editor token outside the workspace at `%LOCALAPPDATA%/MotionSmithNexus/<project-hash>/editor.token`; do not distribute that file. Existing bridges must be restarted after this upgrade. Scripts using the client token to approve writes now receive HTTP 403 and must use explicit Editor authorization in a trusted test harness.
 
 ## Current boundaries and validation
 

@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 
-from providers import run_cli, model_catalog, validate_model, connection_details, connection_error
+from providers import run_cli, model_catalog, validate_model, connection_details, connection_error, GEMINI_NATIVE_DISABLED
 from editor_channel import EditorToolQueue
 
 TERMINAL = {"completed", "failed", "cancelled"}
@@ -287,8 +287,10 @@ class NexusState:
                 details = dict(details)
             if not details["last_error"]:
                 details["last_error"] = errors.get(provider["id"], "")
+            if provider["transport"] == "gemini":
+                details.update(available=False, status="Native execution disabled", last_error=GEMINI_NATIVE_DISABLED)
             result.append({"id": provider["id"], "label": provider.get("label", provider["id"]),
-                           "transport": provider["transport"], "can_write": provider["transport"] in {"codex", "claude", "gemini"},
+                           "transport": provider["transport"], "can_write": provider["transport"] in {"codex", "claude"},
                            "models": model_catalog(provider, refresh=refresh), "manual_model": relay, **details})
         return result
 
@@ -329,8 +331,10 @@ class NexusState:
             for identifier in identifiers:
                 if identifier not in self.providers:
                     raise ValueError("Unknown provider: " + identifier)
+                if self.providers[identifier]["transport"] == "gemini":
+                    raise ValueError(GEMINI_NATIVE_DISABLED)
                 validated[identifier] = validate_model(self.providers[identifier], selections.get(identifier, {}))
-                if mode == "workspace-write" and self.providers[identifier]["transport"] not in {"codex", "claude", "gemini"}:
+                if mode == "workspace-write" and self.providers[identifier]["transport"] not in {"codex", "claude"}:
                     raise ValueError("Only native providers support workspace-write")
                 key = self._session_key(conversation, workspace, identifier)
                 if any(j["session_key"] == key for j in active):
