@@ -19,6 +19,7 @@ from mcp_server import NexusMCPServer
 from providers import account_environment, build_command, decode_event, run_cli, verify_account, connection_details, connection_error, codex_model_catalog, gemini_model_catalog, ensure_gemini_mcp, locate_executable
 from server import NexusServer, StateDirectoryLock, create_editor_token, editor_token_path, pairing_signature
 from state import NexusState, CONTEXT_BUDGET_BYTES, context_size, trim_context
+from task_files import capture_files, finish_files, restore_files
 
 CONFIG = {
     "providers": [
@@ -32,6 +33,172 @@ CONFIG = {
 
 
 class BridgeTests(unittest.TestCase):
+    def test_task_id_in_provider_mcp_arguments_for_new_and_resumed_jobs(self):
+        for transport in ("codex", "claude"):
+            for session in ("", "existing-session"):
+                job = {"id": "job-42", "mode": "workspace-write", "editor_tools": ["get_selection"], "state_dir": self.directory.name}
+                args = build_command({"transport": transport}, transport + ".exe", job, session)
+                if transport == "codex":
+                    mcp = json.loads(next(a.split("=", 1)[1] for a in args if a.startswith("mcp_servers.nexus.args=")))
+                else:
+                    mcp = json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]["nexus"]["args"]
+                self.assertEqual(mcp[mcp.index("--task-id") + 1], "job-42")
+
+    def test_mcp_cli_accepts_task_id(self):
+        result = subprocess.run([sys.executable, str(Path(__file__).with_name("mcp_server.py")), "--task-id", "job-42"],
+            input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n", capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"jsonrpc": "2.0", "id": 1, "result": {}})
+
+    def test_task_id_default_preview_and_invalid_ids(self):
+        queue = self.state.editor_channel
+        queue.register("editor", {"tools": [{"name": "write", "class": "write", "supports_preview": True, "input_schema": {}}]})
+        call = queue.submit("write", {}, "job-42")
+        preview = queue.poll("editor")["call"]
+        self.assertEqual(preview["task_id"], "job-42")
+        queue.reply(call["id"], "editor", preview["lease"], {"success": True})
+        queue.approve(call["id"])
+        self.assertEqual(queue.poll("editor")["call"]["task_id"], "job-42")
+        queue.reply(call["id"], "editor", queue.calls[call["id"]]["lease"], {"success": True})
+        plain = queue.submit("write", {})
+        self.assertEqual(queue.get(plain["id"])["task_id"], "")
+        for bad in (None, 123, "../outside", "a/b", "x" * 129):
+            with self.assertRaises(ValueError):
+                queue.submit("write", {}, bad)
+
+    def test_file_snapshot_without_git_restores_changes_and_skips_later_user_edits(self):
+        workspace = Path(self.directory.name) / "workspace"
+        files = {"Source/main.cpp": b"original\r\n", "Config/settings.ini": b"[Original]\n",
+                 "Plugins/Test/Source/tool.py": b"print('old')\n", "script.py": b"root script\n"}
+        for name, data in files.items():
+            path = workspace / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        binary = workspace / "Source/ignored.bin"
+        binary.write_bytes(b"\x00binary")
+        excluded = workspace / "Saved/private.py"
+        excluded.parent.mkdir()
+        excluded.write_text("do not snapshot")
+        snapshot = capture_files(workspace, self.directory.name, "task-copy")
+        self.assertTrue(snapshot["available"], snapshot["reason"])
+        self.assertEqual(set(snapshot["files"]), set(files))
+        (workspace / "Source/main.cpp").write_bytes(b"job edit")
+        (workspace / "Config/settings.ini").unlink()
+        (workspace / "Plugins/Test/Source/tool.py").write_bytes(b"job tool")
+        created = workspace / "Source/new.py"
+        created.write_bytes(b"created by job")
+        finish_files(snapshot)
+        self.assertEqual(len(snapshot["changes"]), 4)
+        (workspace / "Plugins/Test/Source/tool.py").write_bytes(b"later user edit")
+        result = restore_files(snapshot)
+        self.assertEqual(set(result["restored"]), {"Source/main.cpp", "Config/settings.ini", "Source/new.py"})
+        self.assertEqual(result["skipped"][0]["path"], "Plugins/Test/Source/tool.py")
+        self.assertEqual((workspace / "Source/main.cpp").read_bytes(), files["Source/main.cpp"])
+        self.assertEqual((workspace / "Config/settings.ini").read_bytes(), files["Config/settings.ini"])
+        self.assertEqual((workspace / "Plugins/Test/Source/tool.py").read_bytes(), b"later user edit")
+        self.assertFalse(created.exists())
+        self.assertEqual(restore_files(snapshot)["restored"], [])
+
+    def test_git_snapshot_preserves_dirty_tree_index_and_untracked_before_images(self):
+        workspace = Path(self.directory.name) / "git-workspace"
+        workspace.mkdir()
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(workspace), *args], stderr=subprocess.DEVNULL)
+        git("init", "-q")
+        git("config", "user.name", "Nexus tests")
+        git("config", "user.email", "tests@nexus.invalid")
+        git("config", "core.autocrlf", "false")
+        (workspace / ".gitignore").write_text("Saved/\n")
+        (workspace / "tracked.py").write_bytes(b"committed\n")
+        git("add", ".")
+        git("commit", "-qm", "fixture")
+        (workspace / "tracked.py").write_bytes(b"preexisting dirty\r\n")
+        git("add", "tracked.py")
+        (workspace / "untracked.py").write_bytes(b"user untracked\r\n")
+        status, index = git("status", "--porcelain", "-z"), git("diff", "--cached", "--binary")
+        snapshot = capture_files(workspace, workspace / "Saved/MotionSmithNexus", "task-git")
+        self.assertTrue(snapshot["available"], snapshot["reason"])
+        self.assertEqual(snapshot["kind"], "git")
+        self.assertEqual(snapshot["git_head"], git("rev-parse", "HEAD").decode().strip())
+        self.assertTrue(snapshot["git_stash"])
+        git("cat-file", "-e", snapshot["git_stash"] + "^{commit}")
+        self.assertEqual(git("status", "--porcelain", "-z"), status)
+        self.assertEqual(git("diff", "--cached", "--binary"), index)
+        (workspace / "tracked.py").write_bytes(b"job tracked")
+        (workspace / "untracked.py").write_bytes(b"job untracked")
+        (workspace / "new.txt").write_bytes(b"job created")
+        finish_files(snapshot)
+        result = restore_files(snapshot)
+        self.assertEqual(set(result["restored"]), {"tracked.py", "untracked.py", "new.txt"})
+        self.assertEqual((workspace / "tracked.py").read_bytes(), b"preexisting dirty\r\n")
+        self.assertEqual((workspace / "untracked.py").read_bytes(), b"user untracked\r\n")
+        self.assertFalse((workspace / "new.txt").exists())
+        self.assertEqual(git("diff", "--cached", "--binary"), index)
+
+    def test_snapshot_budget_and_unsafe_paths_cannot_restore(self):
+        workspace = Path(self.directory.name) / "workspace"
+        workspace.mkdir()
+        (workspace / "code.py").write_bytes(b"large file")
+        too_large = capture_files(workspace, self.directory.name, "task-budget", max_bytes=3)
+        self.assertFalse(too_large["available"])
+        self.assertIn("budget", restore_files(finish_files(too_large))["error"])
+        snapshot = capture_files(workspace, self.directory.name, "task-safe")
+        (workspace / "code.py").write_bytes(b"job edit")
+        finish_files(snapshot)
+        outside = Path(self.directory.name) / "outside.py"
+        outside.write_bytes(b"user file")
+        snapshot["changes"].append({"path": "../outside.py", "before_hash": None, "after_hash": None})
+        result = restore_files(snapshot)
+        self.assertEqual(result["skipped"][0]["path"], "../outside.py")
+        self.assertEqual(outside.read_bytes(), b"user file")
+
+    def test_write_job_file_changes_are_captured_before_runner_and_persisted_at_finish(self):
+        source = Path(self.directory.name) / "code.py"
+        source.write_bytes(b"original")
+        observed = []
+        def runner(provider, job, session, emit, cancelled):
+            observed.append(job["file_snapshot"]["finished"])
+            source.write_bytes(b"job edit")
+            return "session"
+        self.state.runner = runner
+        identifier = self.state.submit(self.request(["codex"], mode="workspace-write"))[0]["id"]
+        deadline = time.time() + 5
+        while self.state.get_job(identifier)["status"] not in {"completed", "failed"} and time.time() < deadline:
+            time.sleep(0.01)
+        job = self.state.get_job(identifier)
+        self.assertEqual(job["status"], "completed")
+        self.assertEqual(observed, [False])
+        self.assertTrue(job["file_snapshot"]["finished"])
+        self.assertEqual(job["changed_files"][0]["path"], "code.py")
+        stored = json.loads((Path(self.directory.name) / "jobs.json").read_text(encoding="utf-8"))[identifier]
+        self.assertEqual(restore_files(stored["file_snapshot"])["restored"], ["code.py"])
+        self.assertEqual(source.read_bytes(), b"original")
+
+    def test_read_only_jobs_never_snapshot_workspace_files(self):
+        self.release.set()
+        with patch("state.capture_files") as capture:
+            identifier = self.state.submit(self.request(["codex"]))[0]["id"]
+            self.state.pool.shutdown(wait=True)
+            self.assertEqual(self.state.get_job(identifier)["status"], "completed")
+            capture.assert_not_called()
+
+    def test_failed_write_job_retains_file_snapshot_and_can_restore_its_partial_edit(self):
+        source = Path(self.directory.name) / "code.py"
+        source.write_bytes(b"original")
+        def runner(provider, job, session, emit, cancelled):
+            source.write_bytes(b"partial job edit")
+            raise RuntimeError("provider failed")
+        self.state.runner = runner
+        identifier = self.state.submit(self.request(["codex"], mode="workspace-write"))[0]["id"]
+        deadline = time.time() + 5
+        while self.state.get_job(identifier)["status"] not in {"completed", "failed"} and time.time() < deadline:
+            time.sleep(0.01)
+        job = self.state.get_job(identifier)
+        self.assertEqual(job["status"], "failed")
+        self.assertTrue(job["file_snapshot"]["finished"])
+        self.assertEqual(job["changed_files"][0]["path"], "code.py")
+        self.assertEqual(restore_files(self.state.jobs[identifier]["file_snapshot"])["restored"], ["code.py"])
+        self.assertEqual(source.read_bytes(), b"original")
     def test_editor_pairing_signature_detects_workspace_endpoint_tampering(self):
         endpoint = {"protocol_version": 1, "auth_version": 2, "editor_auth": "memory", "url": "http://127.0.0.1:12345", "token": "c" * 43}
         signature = pairing_signature(endpoint, "e" * 64)
@@ -59,10 +226,11 @@ class BridgeTests(unittest.TestCase):
             privileged = [("/v1/editor/catalog", {"editor_id": "editor", "catalog": catalog}),
                 ("/v1/editor/poll", {"editor_id": "editor"}),
                 ("/v1/editor/reply", {}), ("/v1/editor/calls/unknown/approve", {}),
-                ("/v1/editor/calls/unknown/reject", {}), ("/v1/shutdown", {})]
+                ("/v1/editor/calls/unknown/reject", {}), ("/v1/shutdown", {}), ("/v1/tasks/job-42/undo", {})]
             for route, body in privileged:
                 self.assertEqual(post(route, body, client_token)[0], 403, route)
             self.assertFalse(self.state.editor_channel.is_connected())
+            self.assertEqual(post("/v1/tasks/job-42/undo", {}, editor_token)[0], 404)  # B2 remains deferred.
             self.assertEqual(post(*privileged[0], editor_token)[0], 200)
             call = post("/v1/editor/calls", {"tool": "write", "arguments": {}}, client_token)[1]
             self.assertEqual(call["status"], "waiting_approval")
@@ -797,6 +965,7 @@ class BridgeTests(unittest.TestCase):
                 ]
             })
 
+            observed_tasks = []
             # Background thread to simulate Editor handling the tool call
             def editor_worker():
                 deadline = time.time() + 2
@@ -804,6 +973,7 @@ class BridgeTests(unittest.TestCase):
                     poll = self.state.editor_channel.poll("editor-1")
                     call = poll.get("call")
                     if call:
+                        observed_tasks.append(call["task_id"])
                         self.state.editor_channel.reply(call["id"], "editor-1", call["lease"], {
                             "success": True,
                             "summary": "Found 1 actor selected",
@@ -816,7 +986,7 @@ class BridgeTests(unittest.TestCase):
             t.start()
 
             out = io.StringIO()
-            mcp = NexusMCPServer(state_dir=self.directory.name, stdout=out, call_timeout=5.0)
+            mcp = NexusMCPServer(state_dir=self.directory.name, stdout=out, call_timeout=5.0, task_id="job-42")
             mcp.process_message({
                 "jsonrpc": "2.0",
                 "id": 42,
@@ -830,6 +1000,7 @@ class BridgeTests(unittest.TestCase):
             self.assertIn("Found 1 actor selected", text)
             self.assertIn("BP_Hero_1", text)
             t.join(timeout=2)
+            self.assertEqual(observed_tasks, ["job-42"])
         finally:
             server.shutdown()
             server.server_close()

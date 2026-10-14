@@ -125,7 +125,8 @@ class NexusHandler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         editor_only = self.command == "POST" and (path in {
             "/v1/shutdown", "/v1/editor/catalog", "/v1/editor/poll", "/v1/editor/reply",
-        } or (path.startswith("/v1/editor/calls/") and path.endswith(("/approve", "/reject"))))
+        } or (path.startswith("/v1/editor/calls/") and path.endswith(("/approve", "/reject"))) or
+            (path.startswith("/v1/tasks/") and path.endswith("/undo")))
         if editor_only and not is_editor:
             self._send(403, {"error": "Editor authorization required"})
             return False
@@ -193,7 +194,7 @@ class NexusHandler(BaseHTTPRequestHandler):
             elif path == "/v1/editor/poll":
                 result = state.editor_channel.poll(body.get("editor_id"))
             elif path == "/v1/editor/calls":
-                result = state.editor_channel.submit(body.get("tool"), body.get("arguments", {}))
+                result = state.editor_channel.submit(body.get("tool"), body.get("arguments", {}), body.get("task_id", ""))
             elif path.startswith("/v1/editor/calls/") and path.endswith("/approve"):
                 call_id = unquote(path.split("/")[4])
                 result = state.editor_channel.approve(call_id)

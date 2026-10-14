@@ -66,9 +66,11 @@ class EditorToolQueue:
             connected = bool(self.editor and self.clock() - self.editor["seen"] < 30)
             return {"connected": connected, "tools": copy.deepcopy(list(self.editor["tools"].values())) if connected else []}
 
-    def submit(self, tool, arguments):
+    def submit(self, tool, arguments, task_id=""):
         if not isinstance(tool, str) or not isinstance(arguments, dict) or len(json.dumps(arguments)) > 64000:
             raise ValueError("Invalid tool call")
+        if not isinstance(task_id, str) or len(task_id) > 128 or any(not (c.isascii() and (c.isalnum() or c in "_-")) for c in task_id):
+            raise ValueError("Invalid task ID")
         with self.lock:
             self.expire()
             if not self.editor or self.clock() - self.editor["seen"] >= 30:
@@ -96,6 +98,7 @@ class EditorToolQueue:
             self.calls[identifier] = {
                 "id": identifier,
                 "tool": tool,
+                "task_id": task_id,
                 "arguments": copy.deepcopy(arguments),
                 "editor_id": self.editor["id"],
                 "status": status,
@@ -118,6 +121,7 @@ class EditorToolQueue:
                     approvals.append({
                         "id": call["id"],
                         "tool": call["tool"],
+                        "task_id": call["task_id"],
                         "arguments": copy.deepcopy(call["arguments"]),
                         "status": call["status"],
                         "deadline": call["deadline"],
@@ -161,7 +165,7 @@ class EditorToolQueue:
             for call in self.calls.values():
                 if call["editor_id"] == identifier and call["status"] == "waiting_approval" and call["preview_status"] in {"queued", "running"}:
                     call["preview_status"] = "running"
-                    return {"call": {"id": call["id"], "tool": call["tool"], "arguments": copy.deepcopy(call["arguments"]), "lease": call["preview_lease"], "kind": "preview"}}
+                    return {"call": {"id": call["id"], "tool": call["tool"], "task_id": call["task_id"], "arguments": copy.deepcopy(call["arguments"]), "lease": call["preview_lease"], "kind": "preview"}}
             for status in ("running", "queued"):
                 for call in self.calls.values():
                     if call["editor_id"] == identifier and call["status"] == status:
@@ -187,7 +191,7 @@ class EditorToolQueue:
                             call["result"] = {"success": False, "error": "Write tool requires user approval", "data": {}}
                             continue
                         call["status"] = "running"
-                        return {"call": {k: copy.deepcopy(call[k]) for k in ("id", "tool", "arguments", "lease")}}
+                        return {"call": {k: copy.deepcopy(call[k]) for k in ("id", "tool", "task_id", "arguments", "lease")}}
             return {"call": None}
 
     def reply(self, identifier, editor_id, lease, result):
@@ -234,4 +238,4 @@ class EditorToolQueue:
     def get(self, identifier):
         with self.lock:
             self.expire()
-            return {k: copy.deepcopy(self.calls[identifier][k]) for k in ("id", "tool", "status", "result")}
+            return {k: copy.deepcopy(self.calls[identifier][k]) for k in ("id", "tool", "task_id", "status", "result")}

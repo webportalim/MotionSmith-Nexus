@@ -105,12 +105,13 @@ def bridge_request(method: str, path: str, body: dict | None = None,
 class NexusMCPServer:
     """Stdio JSON-RPC 2.0 MCP server implementation."""
 
-    def __init__(self, state_dir: str | Path | None = None, stdin=None, stdout=None, call_timeout: float = 300.0, read_only: bool = False):
+    def __init__(self, state_dir: str | Path | None = None, stdin=None, stdout=None, call_timeout: float = 300.0, read_only: bool = False, task_id: str = ""):
         self.state_dir = state_dir
         self.stdin = stdin or sys.stdin
         self.stdout = stdout or sys.stdout
         self.call_timeout = call_timeout
         self.read_only = read_only
+        self.task_id = task_id
 
     def send_response(self, response: dict) -> None:
         """Writes newline-delimited JSON-RPC response."""
@@ -188,7 +189,7 @@ class NexusMCPServer:
                 return
 
         # Submit call to Editor queue via Bridge
-        submit_resp = bridge_request("POST", "/v1/editor/calls", body={"tool": tool_name, "arguments": arguments},
+        submit_resp = bridge_request("POST", "/v1/editor/calls", body={"tool": tool_name, "arguments": arguments, "task_id": self.task_id},
                                      state_dir=self.state_dir)
         if "error" in submit_resp:
             self.send_response({
@@ -354,13 +355,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="MotionSmith Nexus MCP Server")
     parser.add_argument("--state-dir", type=str, default="", help="Path to Saved/MotionSmithNexus")
     parser.add_argument("--read-only", action="store_true")
+    parser.add_argument("--task-id", default="", help="Bridge job ID for task-scoped Editor calls")
     args = parser.parse_args()
 
     # Windows defaults stdio to the ANSI code page; MCP requires UTF-8 (actor/asset names may be non-ASCII).
     for stream in (sys.stdin, sys.stdout):
         stream.reconfigure(encoding="utf-8", newline="\n")
     state_dir = args.state_dir or os.environ.get("MOTIONSMITH_STATE_DIR", "")
-    server = NexusMCPServer(state_dir=state_dir, read_only=args.read_only)
+    server = NexusMCPServer(state_dir=state_dir, read_only=args.read_only, task_id=args.task_id)
     server.run()
 
 

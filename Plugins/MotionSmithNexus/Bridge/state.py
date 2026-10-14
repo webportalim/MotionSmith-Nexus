@@ -13,6 +13,7 @@ import uuid
 
 from providers import run_cli, model_catalog, validate_model, connection_details, connection_error, GEMINI_NATIVE_DISABLED
 from editor_channel import EditorToolQueue
+from task_files import capture_files, finish_files
 
 TERMINAL = {"completed", "failed", "cancelled"}
 RELAY_TTL = 180
@@ -403,33 +404,50 @@ class NexusState:
                     self._event(job, kind, text)
                     self._persist()
 
+        snapshot, session, failure = None, "", None
         try:
-            session = self.runner(self.providers[job["provider"]], copy.deepcopy(job), session_id, emit, cancelled)
-            with self.lock:
-                if job["status"] not in TERMINAL:
-                    job["status"] = "completed"
-                    self.provider_errors.pop(job["provider"], None)
-                    if session:
-                        self.sessions[job["session_key"]] = session
-                    self._event(job, "completed", "Turn completed")
+            if job["mode"] == "workspace-write":
+                snapshot = capture_files(job["workspace"], self.directory, job["id"])
+                with self.lock:
+                    job["file_snapshot"] = snapshot
                     self._persist()
+            if not cancelled():
+                session = self.runner(self.providers[job["provider"]], copy.deepcopy(job), session_id, emit, cancelled)
         except Exception as error:
+            failure = error
+        finally:
+            if snapshot is not None:
+                finish_files(snapshot)
             with self.lock:
+                if snapshot is not None:
+                    job["file_snapshot"] = snapshot
+                    job["changed_files"] = copy.deepcopy(snapshot["changes"])
                 if job["status"] not in TERMINAL:
-                    job["status"] = "failed"
-                    job["connection_error"] = connection_error(error)
-                    self.provider_errors[job["provider"]] = job["connection_error"]
-                    self._event(job, "error", str(error))
-                    self._persist()
+                    if failure is not None:
+                        job["status"] = "failed"
+                        job["connection_error"] = connection_error(failure)
+                        self.provider_errors[job["provider"]] = job["connection_error"]
+                        self._event(job, "error", str(failure))
+                    else:
+                        job["status"] = "completed"
+                        self.provider_errors.pop(job["provider"], None)
+                        if session:
+                            self.sessions[job["session_key"]] = session
+                        self._event(job, "completed", "Turn completed")
+                self._persist()
 
     def get_job(self, identifier, after=0):
         self.expire()
         with self.lock:
             job = self.jobs[identifier]
-            return {"id": identifier, "provider": job["provider"], "status": job["status"],
+            result = {"id": identifier, "provider": job["provider"], "status": job["status"],
                     "mode": job["mode"],
                     "connection_error": job.get("connection_error", ""),
                     "cursor": job["cursor"], "events": copy.deepcopy([e for e in job["events"] if e["sequence"] > after])}
+            if "file_snapshot" in job:
+                result["file_snapshot"] = {k: copy.deepcopy(job["file_snapshot"][k]) for k in ("available", "reason", "finished", "kind")}
+                result["changed_files"] = copy.deepcopy(job.get("changed_files", []))
+            return result
 
     def cancel(self, identifier):
         with self.lock:

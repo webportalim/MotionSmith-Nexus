@@ -33,6 +33,8 @@ The UI sends a versioned request and never constructs provider shell commands. A
 
 The plugin starts the bridge invisibly using Unreal's bundled Python; no separate Python installation or PowerShell launch is needed. A healthy, current bridge is reused. Only the plugin's own child process is stopped on Editor shutdown. A crashed bridge requires **Yeniden başlat**; startup failures are bounded to three attempts.
 
+Manual bridge startup (`RunBridge.ps1`, `LaunchTest.ps1 -NoEditor`) is for development only. In this mode the Editor credential is stored in a file under `%LOCALAPPDATA%/MotionSmithNexus/<project-hash>/editor.token` and can be read by an agent with shell access (T21 security review, R1). Release usage must use the default Editor-launched bridge, which keeps the Editor credential in memory.
+
 **Project Settings > Plugins > MotionSmith Nexus** controls allowed content folders (default `/Game`), an optional Python executable override, and automatic bridge startup. Content write targets declared in the tool catalog (`write_path_arguments`) are checked before approval and again before execution. Actor/class references and read sources are excluded; asset renames check both the source being moved and the destination. Write tools that support preview show their change table on the approval card; preview failure falls back to arguments and never grants approval.
 
 The development repository is a UE 5.8 host project (`MotionSmithNexusTest.uproject`) whose `Plugins/MotionSmithNexus` folder is this plugin; see the repository root `README.md` for the test environment.

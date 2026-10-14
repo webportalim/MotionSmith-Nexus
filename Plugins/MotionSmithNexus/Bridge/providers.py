@@ -373,6 +373,8 @@ def build_command(provider, executable, job, session_id, editor_tools=None):
         mcp_args += ["--read-only"]
     if state_dir:
         mcp_args += ["--state-dir", str(state_dir)]
+    if job.get("id"):
+        mcp_args += ["--task-id", job["id"]]
 
     if provider["transport"] == "gemini":
         if job.get("mode") != "read-only":
