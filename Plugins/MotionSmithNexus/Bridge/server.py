@@ -91,7 +91,7 @@ class NexusServer(ThreadingHTTPServer):
 
 
 class NexusHandler(BaseHTTPRequestHandler):
-    server_version = "MotionSmithNexus/0.1"
+    server_version = "MotionSmithNexus/0.2"
 
     def log_message(self, *_):
         pass  # Never log pairing tokens, prompts or provider output.

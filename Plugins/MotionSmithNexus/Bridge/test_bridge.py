@@ -19,7 +19,7 @@ from mcp_server import NexusMCPServer
 from providers import account_environment, build_command, decode_event, run_cli, verify_account, connection_details, connection_error, codex_model_catalog, gemini_model_catalog, ensure_gemini_mcp, locate_executable
 from server import NexusServer, StateDirectoryLock, create_editor_token, editor_token_path, pairing_signature
 from state import NexusState, CONTEXT_BUDGET_BYTES, context_size, trim_context
-from task_files import capture_files, finish_files, restore_files
+from task_files import capture_files, finish_files, restore_files, MAX_SNAPSHOT_BYTES
 
 CONFIG = {
     "providers": [
@@ -126,14 +126,53 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(git("diff", "--cached", "--binary"), index)
         (workspace / "tracked.py").write_bytes(b"job tracked")
         (workspace / "untracked.py").write_bytes(b"job untracked")
-        (workspace / "new.txt").write_bytes(b"job created")
+        (workspace / "new.py").write_bytes(b"job created")
         finish_files(snapshot)
         result = restore_files(snapshot)
-        self.assertEqual(set(result["restored"]), {"tracked.py", "untracked.py", "new.txt"})
+        self.assertEqual(set(result["restored"]), {"tracked.py", "untracked.py", "new.py"})
         self.assertEqual((workspace / "tracked.py").read_bytes(), b"preexisting dirty\r\n")
         self.assertEqual((workspace / "untracked.py").read_bytes(), b"user untracked\r\n")
-        self.assertFalse((workspace / "new.txt").exists())
+        self.assertFalse((workspace / "new.py").exists())
         self.assertEqual(git("diff", "--cached", "--binary"), index)
+
+    def test_git_snapshot_ignores_large_tracked_assets_and_binary_files(self):
+        workspace = Path(self.directory.name) / "git-workspace"
+        workspace.mkdir()
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(workspace), *args], stderr=subprocess.DEVNULL)
+        git("init", "-q")
+        git("config", "user.name", "Nexus tests")
+        git("config", "user.email", "tests@nexus.invalid")
+        git("config", "core.autocrlf", "false")
+        (workspace / ".gitignore").write_text("Saved/\n")
+        (workspace / "Content").mkdir()
+        asset = workspace / "Content/Large.uasset"
+        with asset.open("wb") as stream:
+            stream.seek(MAX_SNAPSHOT_BYTES)
+            stream.write(b"\x00")
+        (workspace / "Content/excluded.py").write_bytes(b"Content must not enter file snapshots")
+        (workspace / "Source").mkdir()
+        source = workspace / "Source/main.cpp"
+        source.write_bytes(b"original\r\n")
+        (workspace / "Source/binary.dat").write_bytes(b"\x00binary")
+        (workspace / "Source/asset.umap").write_bytes(b"not a source file")
+        git("add", ".")
+        git("commit", "-qm", "fixture")
+        source.write_bytes(b"before job\r\n")
+        status = git("status", "--porcelain", "-z")
+        snapshot = capture_files(workspace, workspace / "Saved/MotionSmithNexus", "task-assets")
+        self.assertTrue(snapshot["available"], snapshot["reason"])
+        self.assertEqual(snapshot["kind"], "git")
+        self.assertEqual(set(snapshot["files"]), {"Source/main.cpp"})
+        self.assertEqual(snapshot["bytes"], len(b"before job\r\n"))
+        self.assertEqual(git("status", "--porcelain", "-z"), status)
+        self.assertFalse((Path(snapshot["backup_dir"]) / "Content").exists())
+        source.write_bytes(b"job edit")
+        finish_files(snapshot)
+        self.assertEqual([change["path"] for change in snapshot["changes"]], ["Source/main.cpp"])
+        self.assertEqual(restore_files(snapshot)["restored"], ["Source/main.cpp"])
+        self.assertEqual(source.read_bytes(), b"before job\r\n")
+        self.assertEqual(asset.stat().st_size, MAX_SNAPSHOT_BYTES + 1)
 
     def test_snapshot_budget_and_unsafe_paths_cannot_restore(self):
         workspace = Path(self.directory.name) / "workspace"

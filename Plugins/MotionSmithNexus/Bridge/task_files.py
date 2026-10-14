@@ -11,7 +11,7 @@ import uuid
 
 MAX_SNAPSHOT_BYTES = 50 * 1024 * 1024
 EXCLUDED = {".git", ".codex", ".agents", ".aws", ".vs", "saved", "binaries",
-            "intermediate", "deriveddatacache", "backups", "task-backups", "__pycache__"}
+            "intermediate", "deriveddatacache", "backups", "task-backups", "content", "__pycache__"}
 
 
 def _path(root, relative):
@@ -50,11 +50,18 @@ def _text(data):
     return data.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" not in data
 
 
+def _in_scope(relative):
+    path = PurePosixPath(relative)
+    parts = tuple(p.lower() for p in path.parts)
+    source = parts[0] in {"source", "config"} or (len(parts) > 2 and parts[0] == "plugins" and parts[2] == "source")
+    return not _excluded(relative) and path.suffix.lower() not in {".uasset", ".umap"} and (source or path.suffix.lower() in {".ini", ".py"})
+
+
 def _candidates(root, kind):
     if kind == "git":
         tracked = _git(root, "ls-files", "-z").decode("utf-8").split("\0")
         untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z").decode("utf-8").split("\0")
-        return {name: name in tracked for name in tracked + untracked if name and not _excluded(name)}
+        return {name: False for name in tracked + untracked if name and _in_scope(name)}
     result = {}
     def fail_scan(error):
         raise error
@@ -64,9 +71,7 @@ def _candidates(root, kind):
         for name in files:
             path = Path(directory) / name
             relative = path.relative_to(root).as_posix()
-            parts = tuple(p.lower() for p in PurePosixPath(relative).parts)
-            source = parts[0] in {"source", "config"} or (len(parts) > 2 and parts[0] == "plugins" and parts[2] == "source")
-            if not _excluded(relative) and (source or path.suffix.lower() in {".ini", ".py"}):
+            if _in_scope(relative):
                 result[relative] = False
     return result
 
