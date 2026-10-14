@@ -11,7 +11,7 @@ Phase 1 ✅, Phase 2 çıkış kriteri ✅. Öncelik: **ürünü kullanılabilir
 | Sıra | Codex | Gemini (paralel) |
 |---|---|---|
 | 1 | T09 sürükle-bırak + bağlam bütçesi | T17 PIE otomasyonu |
-| 2 | **T21a güvenlik düzeltmeleri S1+S2+S3** ([T21-security-review.md](T21-security-review.md)) | T18 görsel bağlam (tool tarafı) |
+| 2 | ✅ **T21a güvenlik düzeltmeleri S1+S2+S3** — lider doğruladı (`65d38f2`) | T18 görsel bağlam (tool tarafı) |
 | 2b | T11 dosya/asset kilidi | — |
 | 3 | T16 görev bazlı geri alma (bridge+panel) | T16 Editor tarafı (transaction gruplama) |
 | 4 | T19 çökme sonrası kurtarma | — |

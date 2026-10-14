@@ -48,3 +48,17 @@ Token zorunlu olduğu için kabul edilebilir. İsteğe bağlı sertleştirme: e�
 ## Öncelik
 S1 ve S2 → **v0.2.0 öncesi zorunlu** (QUEUE T20'den önce). S3 → v0.2.0'a dahil. S4–S5 → isteğe bağlı.
 İncelenmeyenler: `connector.py` ayrıntısı, `NexusBridgeProcess.cpp` süreç sonlandırma ayrıntısı, Codex `windows.sandbox="elevated"` davranışı (Codex dokümantasyonuyla doğrulanmalı).
+
+---
+
+## Doğrulama — T21a (commit `65d38f2`), lider incelemesi 2026-10-15
+- **S1 ✅** İki kimlik: `editor_token` (approve/reject, catalog register, poll, reply, shutdown) ve `client_token`. Varsayılan (Editor bridge'i başlatır) modda editor_token `BCryptGenRandom` ile üretilir, yalnız `CreateProc` anında env ile verilir ve Editor ortamından hemen geri alınır; bridge `os.environ.pop` ile siler, `providers.py` env temizliğinde de var → CLI'lara geçmez. `bridge.json` HMAC imzası taşır; panel editor_token'ı göndermeden önce imzayı sabit sürede doğrular → agent `bridge.json`'u sahte sunucuya yönlendirip token yakalayamaz.
+- **S2 ✅** ADR-009: Gemini `can_write=false`; `--dangerously-skip-permissions` kaldırıldı; izinler gerçek CLI'da kanıtlanana kadar native Gemini **hiç başlatılmaz** (read-only dahil). Relay yolu açık.
+- **S3 ✅** Global `~/.gemini` hiç yazılmaz; yalnız açık izole dizinde, bozuk dosyaya dokunmadan, ilk yedekle ve atomik yazar.
+- Testler: 60/60 OK (imza kurcalama, Gemini engeli, config koruma testleri dahil).
+
+### Kalan riskler (kabul edilebilir, belgelendi)
+- **R1 · Düşük — Elle başlatma modu (`local-user`):** `RunBridge.ps1` / `LaunchTest -NoEditor` ile başlatılınca editor_token `%LOCALAPPDATA%\MotionSmithNexus\<hash>\editor.token` dosyasında. Codex sandbox'ı okumayı kısıtlamadığı için shell'li bir agent bu dosyayı okuyabilir → S1 bu modda zayıflar. **Öneri:** README'de elle başlatmayı "yalnız geliştirme" olarak işaretle; yayın varsayılanı Editor başlatmalı mod (zaten öyle).
+- **R2 · Kapsam dışı:** Aynı Windows kullanıcısıyla çalışan bir süreç diğer süreçlerin belleğini okuyabilir (Editor/bridge bellekteki token). OS seviyesinde izolasyon gerektirir; Nexus'un tehdit modeli dışında.
+- **S4/S5** (eklenti token depolaması, Origin sabitleme) açık; isteğe bağlı.
+
