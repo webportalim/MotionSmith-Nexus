@@ -32,6 +32,12 @@
 #include "Tools/NexusToolAddBlueprintFunctionCall.h"
 #include "Tools/NexusToolGetMaterialSummary.h"
 #include "Tools/NexusToolGetNiagaraSummary.h"
+#include "Tools/NexusToolStartPie.h"
+#include "Tools/NexusToolStopPie.h"
+#include "Tools/NexusToolRunAutomationTests.h"
+#include "Tools/NexusToolGetAutomationResults.h"
+#include "Tools/NexusToolDeleteActor.h"
+#include "Tools/NexusToolDeleteAsset.h"
 #include "Editor.h"
 #include "ScopedTransaction.h"
 #include "Editor/Transactor.h"
@@ -90,6 +96,16 @@ void FNexusEditorToolExecutor::RegisterDefaultTools()
     RegisterTool(MakeShared<FNexusToolCreateBlueprint>());
     RegisterTool(MakeShared<FNexusToolAddBlueprintVariable>());
     RegisterTool(MakeShared<FNexusToolAddBlueprintFunctionCall>());
+
+    // Phase 4 / F11: PIE & Automation (T17)
+    RegisterTool(MakeShared<FNexusToolStartPie>());
+    RegisterTool(MakeShared<FNexusToolStopPie>());
+    RegisterTool(MakeShared<FNexusToolRunAutomationTests>());
+    RegisterTool(MakeShared<FNexusToolGetAutomationResults>());
+
+    // Cleanup & Lifecycle
+    RegisterTool(MakeShared<FNexusToolDeleteActor>());
+    RegisterTool(MakeShared<FNexusToolDeleteAsset>());
 }
 
 void FNexusEditorToolExecutor::RegisterTool(const TSharedRef<INexusEditorTool>& Tool)

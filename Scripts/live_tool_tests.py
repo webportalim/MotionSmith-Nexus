@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import subprocess
 import sys
 import time
 import urllib.error
@@ -185,6 +186,15 @@ def run_tests(client: NexusLiveClient) -> int:
             print(f"  [SCHEMA ERROR] {err}")
             return False, {"error": str(err)}
 
+        # Hard safety enforcement: never touch or save maps or anything outside /Game/NexusTests/
+        if tool_name == "save_assets":
+            packages = args.get("packages", [])
+            for pkg in packages:
+                if not isinstance(pkg, str) or not pkg.startswith("/Game/NexusTests/"):
+                    raise ValueError(f"CRITICAL SAFETY VIOLATION: save_assets attempted on non-test package '{pkg}'!")
+                if "NexusTest" in pkg and not pkg.startswith("/Game/NexusTests/"):
+                    raise ValueError(f"CRITICAL SAFETY VIOLATION: save_assets attempted on map package '{pkg}'!")
+
         sub = client.submit_call(tool_name, args)
         if "error" in sub:
             # Submission failure at bridge level (HTTP error, bridge path reject, etc.)
@@ -235,6 +245,10 @@ def run_tests(client: NexusLiveClient) -> int:
     test_actor_label = f"Nexus_LiveTestBall_{run_id}"
     test_child_label = f"Nexus_LiveTestChild_{run_id}"
     test_cam_name = f"Nexus_LiveTestCam_{run_id}"
+
+    # Track spawned actors and created assets for strict teardown/cleanup
+    spawned_actors: list[str] = []
+    created_assets: list[str] = []
 
     # 1. READ TOOLS TEST (Independent read tools)
     print("\n--- Running Read Tool Tests ---")
@@ -384,6 +398,8 @@ def run_tests(client: NexusLiveClient) -> int:
         results["create_level_sequence"].status = "PASS" if ok else "FAIL"
         results["create_level_sequence"].note = out.get("result", {}).get("summary", "")[:80]
         seq_created = ok
+        if ok:
+            created_assets.append(test_seq_path)
         print(f"[{results['create_level_sequence'].status}] create_level_sequence: {results['create_level_sequence'].note}")
 
     # get_sequence_summary: Run immediately after sequence is created
@@ -409,6 +425,8 @@ def run_tests(client: NexusLiveClient) -> int:
         }, expected_success=True)
         results["spawn_actor"].status = "PASS" if ok else "FAIL"
         results["spawn_actor"].note = out.get("result", {}).get("summary", "")[:80]
+        if ok:
+            spawned_actors.append(test_actor_label)
         print(f"[{results['spawn_actor'].status}] spawn_actor: {results['spawn_actor'].note}")
 
     # rename_actor
@@ -423,6 +441,7 @@ def run_tests(client: NexusLiveClient) -> int:
         print(f"[{results['rename_actor'].status}] rename_actor: {results['rename_actor'].note}")
         if ok:
             test_actor_label = renamed_actor_label
+            spawned_actors.append(renamed_actor_label)
 
     # set_actor_transform
     if "set_actor_transform" in tools:
@@ -461,6 +480,7 @@ def run_tests(client: NexusLiveClient) -> int:
             for app in approvals:
                 client.approve_call(app["id"])
             time.sleep(1.0)
+            spawned_actors.append(test_child_label)
         except ValueError as e:
             print(f"  [SCHEMA ERROR] in attach_actor child spawn helper: {e}")
 
@@ -534,6 +554,8 @@ def run_tests(client: NexusLiveClient) -> int:
         }, expected_success=True)
         results["add_camera"].status = "PASS" if ok else "FAIL"
         results["add_camera"].note = out.get("result", {}).get("summary", "")[:80]
+        if ok:
+            spawned_actors.append(test_cam_name)
         print(f"[{results['add_camera'].status}] add_camera: {results['add_camera'].note}")
 
     # add_camera_cut
@@ -576,6 +598,8 @@ def run_tests(client: NexusLiveClient) -> int:
         }, expected_success=True)
         results["duplicate_asset"].status = "PASS" if ok else "FAIL"
         results["duplicate_asset"].note = out.get("result", {}).get("summary", "")[:80]
+        if ok:
+            created_assets.append(test_seq_copy)
         print(f"[{results['duplicate_asset'].status}] duplicate_asset: {results['duplicate_asset'].note}")
 
     if "rename_asset" in tools:
@@ -585,6 +609,8 @@ def run_tests(client: NexusLiveClient) -> int:
         }, expected_success=True)
         results["rename_asset"].status = "PASS" if ok else "FAIL"
         results["rename_asset"].note = out.get("result", {}).get("summary", "")[:80]
+        if ok:
+            created_assets.append(test_seq_renamed)
         print(f"[{results['rename_asset'].status}] rename_asset: {results['rename_asset'].note}")
 
     # 3. BLUEPRINT WORKFLOW (T04). Create unique BP_LiveTest target per run under /Game/NexusTests.
@@ -604,6 +630,8 @@ def run_tests(client: NexusLiveClient) -> int:
             results[tool_name] = TestRecord(tool_name, "write", "FAIL", "Required T04 tool is missing")
             continue
         ok, out = execute_and_verify(tool_name, args)
+        if tool_name == "create_blueprint" and ok:
+            created_assets.append(bp_path)
         data = out.get("result", {}).get("data", {})
         if tool_name == "add_blueprint_function_call":
             function_node_guid = data.get("node_guid")
@@ -624,6 +652,8 @@ def run_tests(client: NexusLiveClient) -> int:
     # Compiler diagnostics fixture is separate from the successful Blueprint and is never saved.
     error_bp = "/Game/NexusTests/BP_CompileError_" + run_id
     made, _ = execute_and_verify("create_blueprint", {"asset_path": error_bp})
+    if made:
+        created_assets.append(error_bp)
     inspected, graph_result = execute_and_verify("get_blueprint_summary", {"asset_path": error_bp})
     error_graphs = graph_result.get("result", {}).get("data", {}).get("event_graphs", [])
     event_node = next((node for graph in error_graphs for node in graph.get("nodes", [])
@@ -650,7 +680,72 @@ def run_tests(client: NexusLiveClient) -> int:
         results["compile_blueprint"].status = "FAIL"
         results["compile_blueprint"].note = "Compiler failure did not return a nonempty errors list"
 
-    # 4. NEGATIVE TESTS (VALID SCHEMA BUT NON-EXISTENT TARGETS / EDITOR-LEVEL REJECTION)
+    # 4. PIE & AUTOMATION TESTS (T17)
+    print("\n--- Running PIE & Automation Tests (T17) ---")
+    if "start_pie" in tools and "stop_pie" in tools:
+        pie_started, start_out = execute_and_verify("start_pie", {"mode": "pie"}, expected_success=True)
+        results["start_pie"].status = "PASS" if pie_started else "FAIL"
+        results["start_pie"].note = (start_out.get("result", {}).get("summary") or start_out.get("error", ""))[:80]
+        print(f"[{results['start_pie'].status}] start_pie: {results['start_pie'].note}")
+
+        time.sleep(0.5)
+
+        pie_stopped, stop_out = execute_and_verify("stop_pie", {}, expected_success=True)
+        results["stop_pie"].status = "PASS" if pie_stopped else "FAIL"
+        results["stop_pie"].note = (stop_out.get("result", {}).get("summary") or stop_out.get("error", ""))[:80]
+        print(f"[{results['stop_pie'].status}] stop_pie: {results['stop_pie'].note}")
+    else:
+        if "start_pie" in tools:
+            results["start_pie"].status = "SKIP"
+            results["start_pie"].note = "Requires both start_pie and stop_pie"
+        if "stop_pie" in tools:
+            results["stop_pie"].status = "SKIP"
+            results["stop_pie"].note = "Requires both start_pie and stop_pie"
+
+    if "run_automation_tests" in tools and "get_automation_results" in tools:
+        auto_started, start_auto_out = execute_and_verify(
+            "run_automation_tests",
+            {"filter": "System", "max_tests": 5},
+            expected_success=True
+        )
+        run_id_val = start_auto_out.get("result", {}).get("data", {}).get("run_id")
+        results["run_automation_tests"].status = "PASS" if auto_started and run_id_val else "FAIL"
+        results["run_automation_tests"].note = (
+            start_auto_out.get("result", {}).get("summary") or start_auto_out.get("error", "")
+        )[:80]
+        print(f"[{results['run_automation_tests'].status}] run_automation_tests: {results['run_automation_tests'].note}")
+
+        if run_id_val:
+            poll_start = time.time()
+            final_status = "running"
+            res_note = ""
+            while time.time() - poll_start < 25.0:
+                time.sleep(0.5)
+                ok, res_out = execute_and_verify("get_automation_results", {"run_id": run_id_val}, expected_success=True)
+                if not ok:
+                    res_note = res_out.get("error", "get_automation_results call failed")
+                    break
+                data = res_out.get("result", {}).get("data", {})
+                final_status = data.get("status", "running")
+                res_note = res_out.get("result", {}).get("summary", "")
+                if final_status != "running":
+                    break
+
+            results["get_automation_results"].status = "PASS" if final_status in ("completed", "aborted") else "FAIL"
+            results["get_automation_results"].note = res_note[:80]
+        else:
+            results["get_automation_results"].status = "FAIL"
+            results["get_automation_results"].note = "No run_id returned by run_automation_tests"
+        print(f"[{results['get_automation_results'].status}] get_automation_results: {results['get_automation_results'].note}")
+    else:
+        if "run_automation_tests" in tools:
+            results["run_automation_tests"].status = "SKIP"
+            results["run_automation_tests"].note = "Requires both run_automation_tests and get_automation_results"
+        if "get_automation_results" in tools:
+            results["get_automation_results"].status = "SKIP"
+            results["get_automation_results"].note = "Requires both run_automation_tests and get_automation_results"
+
+    # 5. NEGATIVE TESTS (VALID SCHEMA BUT NON-EXISTENT TARGETS / EDITOR-LEVEL REJECTION)
     print("\n--- Running Negative (Safety) Tests (Valid Schemas, Non-existent Targets) ---")
     neg_tests = [
         ("create_blueprint", {"asset_path": "/Game/NexusTests/BP_InvalidParent_" + run_id,
@@ -665,7 +760,6 @@ def run_tests(client: NexusLiveClient) -> int:
             "keyframes": [{"frame": 1, "location": {"z": 1.0}}]
         }, "binding"),
         ("create_level_sequence", {
-            # Use valid, bridge-allowed path that already exists to trigger Editor duplicate rejection
             "sequence_path": test_seq_path,
             "fps": 30.0,
             "start_frame": 0,
@@ -708,6 +802,19 @@ def run_tests(client: NexusLiveClient) -> int:
         ("get_niagara_summary", {
             "asset_path": f"/Game/NexusTests/NoSuchNiagara_{run_id}"
         }, "could not"),
+        ("start_pie", {
+            "map": f"/Game/Maps/NoSuchMap_{run_id}"
+        }, "could not be found"),
+        ("stop_pie", {}, "no active"),
+        ("run_automation_tests", {
+            "filter": f"NoSuchTest_{run_id}"
+        }, "no automation tests matched"),
+        ("get_automation_results", {
+            "run_id": f"no_such_run_{run_id}"
+        }, "not found"),
+        ("delete_actor", {
+            "actor": f"NoSuchActor_{run_id}"
+        }, "could not be found"),
     ]
 
     for tool_name, args, expected_substr in neg_tests:
@@ -727,7 +834,73 @@ def run_tests(client: NexusLiveClient) -> int:
             else:
                 print(f"  [PASS] Negative test for '{tool_name}' correctly rejected by Editor: {err_msg[:60]}")
 
-    # 5. PRINT REPORT TABLE
+    # 6. TEARDOWN AND CLEANUP
+    print("\n--- Running Teardown and Cleanup ---")
+    # Clean up spawned actors in reverse order
+    actors_to_delete: list[str] = []
+    for act in [test_cam_name, test_child_label, renamed_actor_label, test_actor_label]:
+        if act and act not in actors_to_delete:
+            actors_to_delete.append(act)
+
+    if "delete_actor" in tools:
+        del_count = 0
+        for act in actors_to_delete:
+            ok, out = execute_and_verify("delete_actor", {"actor": act}, expected_success=True)
+            if ok:
+                del_count += 1
+        results["delete_actor"].status = "PASS" if del_count > 0 else "FAIL"
+        results["delete_actor"].note = f"Deleted {del_count} spawned actor(s)"
+        print(f"[{results['delete_actor'].status}] delete_actor: {results['delete_actor'].note}")
+    else:
+        print("  [CLEANUP] delete_actor not in catalog; skipping actor deletion tool call.")
+
+    # Verify destructive tool policy on delete_asset (disabled by bridge policy)
+    if "delete_asset" in tools:
+        sub = client.submit_call("delete_asset", {"asset_path": f"/Game/NexusTests/NoSuchAsset_{run_id}"})
+        if "error" in sub and "destructive" in sub["error"].lower():
+            results["delete_asset"].status = "PASS"
+            results["delete_asset"].note = "Destructive tool correctly blocked by bridge policy"
+        else:
+            results["delete_asset"].status = "FAIL"
+            results["delete_asset"].note = "Destructive tool was not blocked by bridge policy"
+        print(f"[{results['delete_asset'].status}] delete_asset: {results['delete_asset'].note}")
+    else:
+        print("  [CLEANUP] delete_asset not in catalog.")
+
+    # Disk cleanup fallback: purge any lingering *.uasset files under Content/NexusTests matching run_id
+    project_root = Path(__file__).resolve().parent.parent
+    nexus_tests_dir = project_root / "Content" / "NexusTests"
+    if nexus_tests_dir.exists():
+        disk_cleaned = 0
+        for f in nexus_tests_dir.glob(f"*{run_id}*"):
+            try:
+                f.unlink(missing_ok=True)
+                disk_cleaned += 1
+            except Exception as e:
+                print(f"  [CLEANUP WARN] Failed to remove disk file {f.name}: {e}")
+        if disk_cleaned > 0:
+            print(f"  [CLEANUP] Removed {disk_cleaned} test file(s) from Content/NexusTests.")
+
+    # Map integrity verification: ensure NexusTest.umap was never modified
+    map_file = project_root / "Content" / "Maps" / "NexusTest.umap"
+    try:
+        git_check = subprocess.run(
+            ["git", "status", "--porcelain", str(map_file)],
+            cwd=str(project_root),
+            capture_output=True,
+            text=True,
+            check=False
+        )
+        if git_check.stdout.strip():
+            print("  [CLEANUP ALERT] NexusTest.umap was modified! Reverting with git...")
+            subprocess.run(["git", "checkout", "--", str(map_file)], cwd=str(project_root), check=False)
+            print("  [CLEANUP RESTORED] NexusTest.umap restored to clean state.")
+        else:
+            print("  [CLEANUP VERIFIED] NexusTest.umap was untouched.")
+    except Exception as e:
+        print(f"  [CLEANUP WARN] Could not check git status for map: {e}")
+
+    # 7. PRINT REPORT TABLE
     print("\n" + "=" * 80)
     print(f"{'TOOL NAME':<32} | {'CLASS':<8} | {'STATUS':<6} | {'SUMMARY/NOTE'}")
     print("-" * 80)
