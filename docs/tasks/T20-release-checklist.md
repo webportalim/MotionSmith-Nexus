@@ -18,7 +18,7 @@
 - [ ] `server.py` `server_version = "MotionSmithNexus/0.2"`; `mcp_server.py` `serverInfo.version = "0.2.0"`.
 
 ## Lisans
-- [ ] `LICENSE` telif satırı: "Community example contributors" → kullanıcının adı/şirketi (MotionSmith). Orijinal CodexForUnreal MIT atfı korunmalı (README son satırı). **Kullanıcı kararı.**
+- [x] Kök ve plugin `LICENSE`: `Copyright (c) 2026 MotionSmith` eklendi; orijinal `Community example contributors` bildirimi `(original CodexForUnreal prototype)` açıklamasıyla korundu. Lisans metninin geri kalanı ve README son satırındaki atıf değişmedi.
 
 ## Paketleme (C, Editor kapalıyken)
 ```powershell
@@ -35,7 +35,7 @@
 - [ ] Hepsi geçti.
 
 ## Depo temizliği (C)
-- [ ] `Depo/` klasörü (zip/patch/QA ara çıktıları) git'ten çıkarılsın veya `docs/` altına taşınsın; ikili arşivler depoda tutulmasın.
+- [x] `Depo/` içindeki dört dosya silinmeden `Backups/Depo/` altına taşındı ve hash'leri doğrulandı; `Depo/` git'ten çıkarıldı ve ignore edildi. İki Markdown belge `docs/archive/` altına kopyalandı; zip/patch dosyaları yalnız yedekte tutuluyor.
 - [ ] `Content/NexusTests/` git dışında (`.gitignore`'a eklendi); `Content/Maps/NexusTest.umap` test kirliliği içermiyor.
 
 ## Yayın
