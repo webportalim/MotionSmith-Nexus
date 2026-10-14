@@ -9,6 +9,7 @@ class SMultiLineEditableTextBox;
 class SEditableTextBox;
 class SScrollBox;
 class SVerticalBox;
+class SWrapBox;
 
 struct FNexusModel
 {
@@ -70,6 +71,8 @@ public:
     void Construct(const FArguments&);
     virtual ~SNexusPanel() override;
     void Shutdown();
+    virtual FReply OnDragOver(const FGeometry&, const FDragDropEvent&) override;
+    virtual FReply OnDrop(const FGeometry&, const FDragDropEvent&) override;
 
 private:
     void Refresh();
@@ -92,7 +95,8 @@ private:
     void RefreshDiagnostics();
     FString BuildToolActivityText() const;
     TSharedRef<SWidget> BuildMessageBody(const FString& Body);
-    TSharedRef<FJsonObject> CaptureRequestContext() const;
+    TSharedRef<FJsonObject> CaptureRequestContext();
+    void RebuildContextChips();
     void RefreshContextPreview();
     void InvalidateContextPreview();
     FReply NewConversation();
@@ -134,6 +138,9 @@ private:
     TSharedPtr<SMultiLineEditableTextBox> DiagnosticsBox;
     TSharedPtr<SMultiLineEditableTextBox> ContextPreviewBox;
     TSharedPtr<FJsonObject> ContextPreview;
+    TArray<TSharedPtr<FJsonValue>> ContextAttachments;
+    TSharedPtr<SWrapBox> ContextChips;
+    FString ContextBudgetStatus;
     bool bSubmittingWrites = false;
     TMap<FString, FString> ModelChoices, EffortChoices;
     FSlateBrush BackgroundBrush, SurfaceBrush, CardBrush, UserCardBrush, SelectedBrush;

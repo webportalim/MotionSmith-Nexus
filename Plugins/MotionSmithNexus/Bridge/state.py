@@ -16,6 +16,37 @@ from editor_channel import EditorToolQueue
 
 TERMINAL = {"completed", "failed", "cancelled"}
 RELAY_TTL = 180
+CONTEXT_BUDGET_BYTES = 32 * 1024
+
+
+def context_size(context):
+    return len(json.dumps(context, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def trim_context(context):
+    """Keep valid JSON and whole references; discard incidental context first."""
+    if not isinstance(context, dict):
+        raise ValueError("Invalid context")
+    result = copy.deepcopy(context)
+    original = context_size(result)
+    if original <= CONTEXT_BUDGET_BYTES:
+        return result
+    result.pop("_context_budget", None)
+    budget = {"truncated": True, "original_bytes": original,
+              "budget_bytes": CONTEXT_BUDGET_BYTES, "omitted_items": 0}
+    result["_context_budget"] = budget
+    while context_size(result) > CONTEXT_BUDGET_BYTES:
+        keys = [key for key in result if key not in {"attachments", "_context_budget"}]
+        key = next((key for key in ("output_log", "selected_actors") if key in keys), None)
+        if key is None:
+            key = max(keys, key=lambda key: context_size({key: result[key]})) if keys else "attachments"
+        value = result[key]
+        if isinstance(value, list) and value:
+            value.pop()
+        else:
+            del result[key]
+        budget["omitted_items"] += 1
+    return result
 
 
 def write_json(path, value):
@@ -285,9 +316,7 @@ class NexusState:
             workspace = str(workspace_path)
         except OSError:
             raise ValueError("workspace must be an existing directory")
-        context = request.get("context", {})
-        if not isinstance(context, dict) or len(json.dumps(context)) > 64000:
-            raise ValueError("Invalid context")
+        context = trim_context(request.get("context", {}))
         self.expire()
         with self.lock:
             active = [j for j in self.jobs.values() if j["status"] not in TERMINAL]

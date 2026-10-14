@@ -27,6 +27,9 @@
 #include "Interfaces/IPluginManager.h"
 #include "Serialization/JsonSerializer.h"
 #include "Policies/PrettyJsonPrintPolicy.h"
+#include "Policies/CondensedJsonPrintPolicy.h"
+#include "DragAndDrop/AssetDragDropOp.h"
+#include "DragAndDrop/ActorDragDropOp.h"
 
 namespace NexusVisual
 {
@@ -89,6 +92,93 @@ namespace NexusVisual
             return P->Status;
         }
         return TEXT("kullanılamıyor");
+    }
+}
+
+namespace NexusContext
+{
+    constexpr int32 BudgetBytes = 32 * 1024;
+
+    static int32 Size(const TSharedRef<FJsonObject>& Context)
+    {
+        FString Json;
+        FJsonSerializer::Serialize(Context, TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Json));
+        return FTCHARToUTF8(*Json).Length();
+    }
+
+    static void Trim(const TSharedRef<FJsonObject>& Context)
+    {
+        const int32 OriginalBytes = Size(Context);
+        if (OriginalBytes <= BudgetBytes) return;
+        Context->RemoveField(TEXT("_context_budget"));
+        auto Budget = MakeShared<FJsonObject>();
+        Budget->SetBoolField(TEXT("truncated"), true);
+        Budget->SetNumberField(TEXT("original_bytes"), OriginalBytes);
+        Budget->SetNumberField(TEXT("budget_bytes"), BudgetBytes);
+        Context->SetObjectField(TEXT("_context_budget"), Budget);
+        int32 Omitted = 0;
+        Budget->SetNumberField(TEXT("omitted_items"), Omitted);
+        while (Size(Context) > BudgetBytes)
+        {
+            FString Key;
+            for (const TCHAR* Candidate : {TEXT("output_log"), TEXT("selected_actors")})
+                if (Context->HasField(Candidate)) { Key = Candidate; break; }
+            if (Key.IsEmpty())
+            {
+                int32 Largest = -1;
+                for (const auto& Field : Context->Values)
+                {
+                    if (Field.Key == TEXT("attachments") || Field.Key == TEXT("_context_budget")) continue;
+                    auto Single = MakeShared<FJsonObject>();
+                    Single->SetField(Field.Key, Field.Value);
+                    const int32 Bytes = Size(Single);
+                    if (Bytes > Largest) { Largest = Bytes; Key = Field.Key; }
+                }
+                if (Key.IsEmpty()) Key = TEXT("attachments");
+            }
+            const TArray<TSharedPtr<FJsonValue>>* Array;
+            if (Context->TryGetArrayField(Key, Array) && !Array->IsEmpty())
+            {
+                auto Remaining = *Array;
+                Remaining.Pop();
+                Context->SetArrayField(Key, Remaining);
+            }
+            else Context->RemoveField(Key);
+            Budget->SetNumberField(TEXT("omitted_items"), ++Omitted);
+        }
+    }
+
+    static TArray<TSharedPtr<FJsonValue>> FromDrag(const FDragDropEvent& Event)
+    {
+        TArray<TSharedPtr<FJsonValue>> Result;
+        if (auto Assets = Event.GetOperationAs<FAssetDragDropOp>())
+        {
+            for (const FAssetData& Asset : Assets->GetAssets())
+            {
+                if (!Asset.IsValid()) continue;
+                auto Entry = MakeShared<FJsonObject>();
+                Entry->SetStringField(TEXT("kind"), TEXT("asset"));
+                Entry->SetStringField(TEXT("label"), Asset.AssetName.ToString());
+                Entry->SetStringField(TEXT("path"), Asset.GetSoftObjectPath().ToString());
+                Entry->SetStringField(TEXT("class"), Asset.AssetClassPath.ToString());
+                Result.Add(MakeShared<FJsonValueObject>(Entry));
+            }
+        }
+        else if (auto Actors = Event.GetOperationAs<FActorDragDropOp>())
+        {
+            for (const auto& WeakActor : Actors->Actors)
+            {
+                const AActor* Actor = WeakActor.Get();
+                if (!Actor) continue;
+                auto Entry = MakeShared<FJsonObject>();
+                Entry->SetStringField(TEXT("kind"), TEXT("actor"));
+                Entry->SetStringField(TEXT("label"), Actor->GetActorLabel());
+                Entry->SetStringField(TEXT("path"), Actor->GetPathName());
+                Entry->SetStringField(TEXT("class"), Actor->GetClass()->GetPathName());
+                Result.Add(MakeShared<FJsonValueObject>(Entry));
+            }
+        }
+        return Result;
     }
 }
 
@@ -339,6 +429,14 @@ void SNexusPanel::Construct(const FArguments&)
                                     ]
                                 ]
                             ]
+                            + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
+                            [ SNew(STextBlock).Font(Font(9)).ColorAndOpacity(Muted).AutoWrapText(true)
+                                .Text(FText::FromString(TEXT("Drop Content Browser assets or Outliner actors here to add context."))) ]
+                            + SVerticalBox::Slot().AutoHeight()
+                            [ SAssignNew(ContextChips, SWrapBox).UseAllottedSize(true) ]
+                            + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
+                            [ SNew(STextBlock).Font(Font(9)).ColorAndOpacity(Gold).AutoWrapText(true)
+                                .Text_Lambda([this]() { return FText::FromString(ContextBudgetStatus); }) ]
                             + SVerticalBox::Slot().AutoHeight()
                             [ SNew(SBox).MinDesiredHeight(60).MaxDesiredHeight(110)
                                 [ SAssignNew(PromptBox, SMultiLineEditableTextBox).Style(&ComposerStyle).AutoWrapText(true)
@@ -661,7 +759,7 @@ FReply SNexusPanel::Send(bool bBroadcast)
     Body->SetObjectField(TEXT("provider_options"), Options);
     bSubmittingWrites = !bBroadcast && bAllowWrites && Selected && Selected->bCanWrite;
     Body->SetStringField(TEXT("mode"), bSubmittingWrites ? TEXT("workspace-write") : TEXT("read-only"));
-    if (bIncludeContext || bIncludeErrors)
+    if (bIncludeContext || bIncludeErrors || !ContextAttachments.IsEmpty())
     {
         auto Context = ContextPreview.IsValid() ? ContextPreview.ToSharedRef() : CaptureRequestContext();
         Body->SetObjectField(TEXT("context"), Context);
@@ -669,7 +767,9 @@ FReply SNexusPanel::Send(bool bBroadcast)
     bSubmitting = true;
     SubmittedPrompt = Prompt;
     Status = TEXT("Sending...");
+    const FString SubmittedBudgetStatus = ContextBudgetStatus;
     InvalidateContextPreview();
+    ContextBudgetStatus = SubmittedBudgetStatus;
     Append(TEXT("You: ") + Prompt);
     Bridge->Post(TEXT("/v1/jobs"), Body, FNexusResponse::CreateSP(this, &SNexusPanel::OnSubmitted));
     return FReply::Handled();
@@ -1018,6 +1118,8 @@ FReply SNexusPanel::NewConversation()
     SaveConversation();
     Conversation = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphens);
     ConversationTitle = TEXT("New conversation");
+    ContextAttachments.Empty();
+    RebuildContextChips();
     InvalidateContextPreview();
     if (TitleBox) TitleBox->SetText(FText::FromString(ConversationTitle));
     if (HistoryBox) HistoryBox->ClearSelection();
@@ -1026,10 +1128,69 @@ FReply SNexusPanel::NewConversation()
     return FReply::Handled();
 }
 
-TSharedRef<FJsonObject> SNexusPanel::CaptureRequestContext() const
+FReply SNexusPanel::OnDragOver(const FGeometry&, const FDragDropEvent& Event)
+{
+    if (bSubmitting || !Turns.IsEmpty() || bHistoryBusy) return FReply::Unhandled();
+    return Event.GetOperationAs<FAssetDragDropOp>() || Event.GetOperationAs<FActorDragDropOp>()
+        ? FReply::Handled() : FReply::Unhandled();
+}
+
+FReply SNexusPanel::OnDrop(const FGeometry&, const FDragDropEvent& Event)
+{
+    if (bSubmitting || !Turns.IsEmpty() || bHistoryBusy) return FReply::Unhandled();
+    const auto Entries = NexusContext::FromDrag(Event);
+    if (Entries.IsEmpty()) return FReply::Unhandled();
+    for (const auto& Entry : Entries)
+    {
+        const FString Path = Entry->AsObject()->GetStringField(TEXT("path"));
+        if (!ContextAttachments.ContainsByPredicate([&Path](const auto& Existing)
+            { return Existing->AsObject()->GetStringField(TEXT("path")) == Path; }))
+            ContextAttachments.Add(Entry);
+    }
+    RebuildContextChips();
+    InvalidateContextPreview();
+    RefreshContextPreview();
+    return FReply::Handled();
+}
+
+void SNexusPanel::RebuildContextChips()
+{
+    using namespace NexusVisual;
+    if (!ContextChips) return;
+    ContextChips->ClearChildren();
+    for (const auto& Entry : ContextAttachments)
+    {
+        const auto Data = Entry->AsObject();
+        const FString Path = Data->GetStringField(TEXT("path"));
+        ContextChips->AddSlot().Padding(0, 0, 6, 6)
+        [ SNew(SButton).ButtonStyle(&QuietButtonStyle)
+            .IsEnabled_Lambda([this]() { return !bSubmitting && Turns.IsEmpty() && !bHistoryBusy; })
+            .ToolTipText(FText::FromString(Path + TEXT("\nClick to remove from context.")))
+            .OnClicked_Lambda([this, Path]()
+            {
+                ContextAttachments.RemoveAll([&Path](const auto& Value)
+                    { return Value->AsObject()->GetStringField(TEXT("path")) == Path; });
+                RebuildContextChips();
+                InvalidateContextPreview();
+                RefreshContextPreview();
+                return FReply::Handled();
+            })
+            [ SNew(STextBlock).Text(FText::FromString(Data->GetStringField(TEXT("label")) + TEXT("  ×")))
+                .Font(Font(9)).ColorAndOpacity(Text) ] ];
+    }
+}
+
+TSharedRef<FJsonObject> SNexusPanel::CaptureRequestContext()
 {
     auto Context = bIncludeContext ? FNexusEditorContext::Capture() : MakeShared<FJsonObject>();
     if (bIncludeErrors) Context->SetArrayField(TEXT("output_log"), FNexusEditorContext::CaptureOutputErrors());
+    if (!ContextAttachments.IsEmpty()) Context->SetArrayField(TEXT("attachments"), ContextAttachments);
+    NexusContext::Trim(Context);
+    const TSharedPtr<FJsonObject>* Budget;
+    ContextBudgetStatus = Context->TryGetObjectField(TEXT("_context_budget"), Budget)
+        ? FString::Printf(TEXT("Context trimmed to 32 KB: %d items omitted. Review Preview context."),
+            static_cast<int32>((*Budget)->GetNumberField(TEXT("omitted_items"))))
+        : FString::Printf(TEXT("Context: %.1f / 32 KB"), NexusContext::Size(Context) / 1024.0);
     return Context;
 }
 
@@ -1045,6 +1206,7 @@ void SNexusPanel::RefreshContextPreview()
 void SNexusPanel::InvalidateContextPreview()
 {
     ContextPreview.Reset();
+    ContextBudgetStatus.Empty();
     if (ContextPreviewBox) ContextPreviewBox->SetText(FText::FromString(TEXT("No captured preview. Refresh to inspect context before the next request.")));
 }
 
@@ -1196,6 +1358,8 @@ void SNexusPanel::OpenConversation(TSharedPtr<FNexusConversation> Item)
                     if (!Id.IsEmpty()) Turns.Add(Id, Turn);
                 }
             bAllowWrites = false;
+            ContextAttachments.Empty();
+            RebuildContextChips();
             InvalidateContextPreview();
             WorkspaceBox->SetText(FText::FromString(Workspace));
             FString LastProvider;

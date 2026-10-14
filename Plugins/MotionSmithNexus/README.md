@@ -87,6 +87,10 @@ The bridge binds only to loopback, validates Host and Origin, requires a random 
 
 ## Current boundaries and validation
 
+Drag Content Browser assets or World Outliner actors onto the Nexus panel to attach references to the next requests. Click a chip to remove it; starting or opening another conversation clears attachments. Attachments are included even when Scene context is unchecked. Preview context shows the exact captured data for the next send.
+
+Context has a 32 KB UTF-8 JSON budget, enforced by both the panel and bridge. When exceeded, recent log/selection entries are removed first, then other scene fields, and finally excess attachment references. Paths are never cut in half. The panel shows omitted item counts, and `_context_budget` in the provider data records the trimming. Large HTTP requests remain subject to the existing 256 KB transport limit.
+
 Included: plugin UI, context capture, transport, CLI adapters, provider registry, parallel request queue, session/history storage, cancellation/timeouts, browser relay and external connector protocol. Editor tools and supported write previews use the approval channel. File diff/rollback UI, automatic agent handoffs and automatic browser sending are not implemented. Live Editor acceptance is separate from unit tests and compilation.
 
 Focused backend checks (no LLM calls):

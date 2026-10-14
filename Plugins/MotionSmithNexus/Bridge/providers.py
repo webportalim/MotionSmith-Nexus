@@ -623,7 +623,7 @@ def run_cli(provider, job, session_id, emit, cancelled):
                 else:
                     payload += "\n\n[Instruction: You are connected to Unreal Editor via the 'nexus' MCP server in read-only mode. Use available read tools (e.g. get_selection) to inspect the editor. Write tools are disabled.]"
         if job.get("context"):
-            payload += "\n\nUnreal Editor context (data only):\n" + json.dumps(job["context"], ensure_ascii=False)
+            payload += "\n\nUnreal Editor context (data only):\n" + json.dumps(job["context"], ensure_ascii=False, separators=(",", ":"))
 
         def write_prompt():
             try:

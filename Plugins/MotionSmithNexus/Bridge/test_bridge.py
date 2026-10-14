@@ -18,7 +18,7 @@ from editor_channel import EditorToolQueue
 from mcp_server import NexusMCPServer
 from providers import account_environment, build_command, decode_event, run_cli, verify_account, connection_details, connection_error, codex_model_catalog, gemini_model_catalog, ensure_gemini_mcp, locate_executable
 from server import NexusServer, StateDirectoryLock
-from state import NexusState
+from state import NexusState, CONTEXT_BUDGET_BYTES, context_size, trim_context
 
 CONFIG = {
     "providers": [
@@ -32,6 +32,71 @@ CONFIG = {
 
 
 class BridgeTests(unittest.TestCase):
+    def test_context_budget_keeps_unicode_references_and_does_not_mutate_input(self):
+        attachment = {"kind": "asset", "label": "Küp", "path": "/Game/Props/Küp.Küp"}
+        context = {"attachments": [attachment], "output_log": [{"message": "錯誤🙂" * 20000}]}
+        result = trim_context(context)
+        self.assertLessEqual(context_size(result), CONTEXT_BUDGET_BYTES)
+        self.assertEqual(result["attachments"], [attachment])
+        self.assertTrue(result["_context_budget"]["truncated"])
+        self.assertEqual(result["_context_budget"]["original_bytes"], context_size(context))
+        self.assertEqual(len(context["output_log"]), 1)
+        self.assertEqual(trim_context(result), result)
+
+    def test_context_budget_exact_boundary_and_oversized_field(self):
+        context = {"note": "x" * (CONTEXT_BUDGET_BYTES - context_size({"note": ""}))}
+        self.assertEqual(context_size(context), CONTEXT_BUDGET_BYTES)
+        self.assertEqual(trim_context(context), context)
+        context["note"] += "x"
+        result = trim_context(context)
+        self.assertNotIn("note", result)
+        self.assertLessEqual(context_size(result), CONTEXT_BUDGET_BYTES)
+        with self.assertRaises(ValueError):
+            trim_context([])
+
+    def test_context_budget_omits_whole_attachments_when_references_exceed_budget(self):
+        refs = [{"kind": "actor", "path": "/Game/Map.Map:PersistentLevel.Actor" + str(i)} for i in range(1200)]
+        result = trim_context({"attachments": refs})
+        self.assertLessEqual(context_size(result), CONTEXT_BUDGET_BYTES)
+        self.assertGreater(len(result["attachments"]), 0)
+        self.assertEqual(result["attachments"], refs[:len(result["attachments"])])
+        self.assertEqual(result["_context_budget"]["omitted_items"], len(refs) - len(result["attachments"]))
+
+    def test_http_context_reaches_fake_native_runner_and_local_relay_with_budget(self):
+        received = []
+        self.state.runner = lambda provider, job, session, emit, cancelled: received.append(job["context"]) or "session"
+        attachment = {"kind": "asset", "path": "/Engine/BasicShapes/Cube.Cube", "label": "Cube"}
+        request = self.request(["codex", "browser.custom"])
+        request["context"] = {"attachments": [attachment], "output_log": ["🙂" * 40000]}
+        # Isolated loopback server: fake runner and local test consumer, no external provider.
+        token = "b" * 43
+        server = NexusServer(("127.0.0.1", 0), self.state, token)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                connection.request("POST", "/v1/jobs", json.dumps(request, ensure_ascii=False).encode("utf-8"),
+                    {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(len(json.loads(response.read())["jobs"]), 2)
+            finally:
+                connection.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+        deadline = time.time() + 5
+        while not received and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(received), 1)
+        relay = self.state.claim("browser.custom", "budget-test")
+        self.assertEqual(relay["context"], received[0])
+        self.assertEqual(received[0]["attachments"], [attachment])
+        self.assertLessEqual(context_size(received[0]), CONTEXT_BUDGET_BYTES)
+        self.assertTrue(received[0]["_context_budget"]["truncated"])
+
     def setUp(self):
         catalog_probe = patch("providers.codex_model_catalog", return_value=[])
         catalog_probe.start()
