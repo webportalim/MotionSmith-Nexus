@@ -10,8 +10,8 @@ Son güncelleme: 2026-10-12 · Plugin sürümü: 0.1.0 (Beta) · Hedef: UE 5.8 /
 
 ```mermaid
 flowchart LR
-    P0[Phase 0<br/>Foundation<br/>✅] --> P1[Phase 1<br/>Functional MVP<br/>🟡 aktif]
-    P1 --> P2[Phase 2<br/>Unreal Integration]
+    P0[Phase 0<br/>Foundation<br/>✅] --> P1[Phase 1<br/>Functional MVP<br/>✅]
+    P1 --> P2[Phase 2<br/>Unreal Integration<br/>🟡 çıkış kriteri ✅]
     P2 --> P3[Phase 3<br/>Multi-Agent]
     P3 --> P4[Phase 4<br/>Advanced Workspace]
 ```
@@ -19,7 +19,7 @@ flowchart LR
 | Faz | Hedef | Çıkış kriteri | Durum |
 |---|---|---|---|
 | [Phase 0 — Foundation](phases/phase-0-foundation.md) | Plugin iskeleti, bridge, provider kaydı, browser relay | Plugin derleniyor, bridge sağlık kontrolünden geçiyor | ✅ |
-| [Phase 1 — Functional MVP](phases/phase-1-mvp.md) | Gerçek bir agent ile panelden uçtan uca güvenilir sohbet | Codex ve Claude Code ile gerçek istek → yanıt → durdur → devam et akışı test host projesinde doğrulandı | 🟡 |
+| [Phase 1 — Functional MVP](phases/phase-1-mvp.md) | Gerçek bir agent ile panelden uçtan uca güvenilir sohbet | Codex ve Claude Code ile gerçek istek → yanıt → durdur → devam et akışı test host projesinde doğrulandı | ✅ |
 | [Phase 2 — Unreal Integration](phases/phase-2-unreal.md) | Agent'ların Editor'ü okuyup güvenli şekilde değiştirebilmesi | Agent onaylı bir diff ile asset/Actor/Sequencer değişikliği yapıp build ile doğrulayabiliyor | 🟡 |
 | [Phase 3 — Multi-Agent](phases/phase-3-multi-agent.md) | Birden çok agent'ın çakışmadan ortak iş yapması | İki agent bağımlı görevleri kuyrukta, kilit çakışması olmadan tamamlıyor | ⬜ |
 | [Phase 4 — Advanced Workspace](phases/phase-4-advanced.md) | Geri alma, otomatik test, görsel bağlam | Hatalı bir agent değişikliği tek adımda geri alınabiliyor; PIE testi rapor üretiyor | ⬜ |

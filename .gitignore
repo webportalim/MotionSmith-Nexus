@@ -8,3 +8,6 @@ __pycache__/
 **/Bridge/providers.local.json
 .serena/
 Backups/
+
+# Live test artifacts (Scripts/live_tool_tests.py, e2e_scenario.py)
+Content/NexusTests/

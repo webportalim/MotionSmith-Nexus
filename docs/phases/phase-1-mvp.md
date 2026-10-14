@@ -1,4 +1,4 @@
-# Phase 1 — Functional MVP · 🟡 aktif
+# Phase 1 — Functional MVP · ✅ (2026-10-14)
 
 **Hedef:** Panelden gerçek agent'larla güvenilir, anlaşılır, günlük kullanılabilir sohbet.
 **Çıkış kriteri:** Test host projesinde Codex ve Claude Code ile gerçek istek → akan yanıt → durdur → Editor'ü yeniden başlat → aynı konuşmaya devam akışı sorunsuz çalışıyor.
@@ -8,14 +8,14 @@
 > **Durum (2026-10-11):** Phase 1 kodu tamam. UE 5.8 derlemesi temiz (0 uyarı), 17 bridge testi geçiyor. **Kalan tek iş: 1.1 kabul testi.**
 
 ## 1.1 Kabul testi (önce bu)
-- [ ] Codex: read-only soru ("seçili Actor'leri açıkla") → yanıt
-- [ ] Codex: write modu ile küçük dosya değişikliği → değişiklik diskte doğrulandı
-- [ ] Claude Code: read-only soru → yanıt
-- [ ] Team review: iki provider'a aynı soru → iki yanıt ayrı görünüyor
-- [ ] Stop: uzun bir istek iptal ediliyor, process kalmıyor
-- [ ] Tarayıcı relay: ChatGPT sekmesiyle bir tam tur
-- [ ] Bulunan hatalar bu dosyanın altına "Bulgular" olarak yazıldı
-
+- [x] Codex: read-only soru ("seçili Actor'leri açıkla") → yanıt
+- [x] Codex: write modu ile küçük dosya değişikliği → değişiklik diskte doğrulandı
+- [x] Claude Code: read-only soru → yanıt
+- [x] Team review: iki provider'a aynı soru → iki yanıt ayrı görünüyor
+- [x] Stop: uzun bir istek iptal ediliyor, process kalmıyor
+- [x] Tarayıcı relay: ChatGPT sekmesiyle bir tam tur
+- [x] Bulunan hatalar bu dosyanın altına "Bulgular" olarak yazıldı
+ — *✅ kullanıcı tarafından tamamlandı (2026-10-14)*
 ## 1.2 Session Management (F03) — kod tamam, Editor kabul testi bekliyor
 - [x] Bridge: konuşma listesi endpoint'i (`GET /v1/conversations`, `/rename`, `/delete`)
 - [x] Panel: konuşma listesi (başlık, tarih, provider'lar)

@@ -1,6 +1,8 @@
 # Lider Rehberi (Codex) — kontrol devri, 2026-10-12
 
-Bu projede şimdiye kadar "toparlama"yı Claude yapıyordu. Artık **lider Codex**. Kullanıcı görevleri [QUEUE.md](QUEUE.md) sırasıyla verir; sen kendi görevini yaparsın **ve** başka bir agent (Gemini) bir görevi bitirdiğinde aşağıdaki toparlamayı uygularsın.
+> **Güncelleme 2026-10-14:** Lider yeniden **Claude**. Bu rehber artık Codex'in, Claude istediğinde uyguladığı **canlı test ve toparlama prosedürüdür**.
+
+Bu projede "toparlama"yı başlangıçta Claude yapıyordu; 2026-10-12–14 arası lider Codex'ti. Kullanıcı görevleri [QUEUE.md](QUEUE.md) sırasıyla verir; sen kendi görevini yaparsın **ve** başka bir agent (Gemini) bir görevi bitirdiğinde aşağıdaki toparlamayı uygularsın.
 
 ## Önce oku
 Kök `README.md`, `docs/README.md`, `docs/ARCHITECTURE.md` (değişmez kurallar), `docs/DECISIONS.md`, ilgili `docs/phases/phase-N.md` (**Bulgular** bölümleri dahil), `docs/tasks/QUEUE.md`.

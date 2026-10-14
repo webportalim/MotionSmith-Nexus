@@ -1,9 +1,23 @@
 # Görev Kuyruğu — MotionSmith Nexus (tüm aşamalar)
 
-> **Lider (kontrol): Codex.** 2026-10-12 itibarıyla toparlama/derleme/canlı test/doküman senkronu Codex'tedir (bkz. [LEAD.md](LEAD.md)).
+> **Lider: Claude (2026-10-14'ten itibaren yeniden).** Claude görev verir, inceler, toparlar. Codex ve Gemini görevleri uygular; Codex ayrıca [LEAD.md](LEAD.md)'deki canlı testleri yürütür (Claude istediğinde).
 > Görevler **sırayla** yapılır. Her görevde: sahip, dosyalar, iş, kabul. Bir görev bitince lider [LEAD.md](LEAD.md)'deki "Toparlama" adımlarını uygular, sonra sıradakine geçilir.
 > **Gemini bir görevi bitirince** Codex'e: "Gemini T<numara> görevini bitirdi (ör. T03). docs/tasks/LEAD.md'deki toparlama adımlarını uygula ve QUEUE.md'de durumunu güncelle." — numarayı Gemini'nin raporundan al.
 > Paralel çalışma yalnızca "Paralel" notu olan görevlerde ve yalnızca dosya sahiplikleri kesişmiyorsa.
+
+## Uygulama sırası (lider kararı, 2026-10-14)
+Phase 1 ✅, Phase 2 çıkış kriteri ✅. Öncelik: **ürünü kullanılabilir ve dağıtılabilir yapmak.** Çoklu-agent orkestrasyonu (T12–T14) ertelendi.
+
+| Sıra | Codex | Gemini (paralel) |
+|---|---|---|
+| 1 | T09 sürükle-bırak + bağlam bütçesi | T17 PIE otomasyonu |
+| 2 | **T21a güvenlik düzeltmeleri S1+S2+S3** ([T21-security-review.md](T21-security-review.md)) | T18 görsel bağlam (tool tarafı) |
+| 2b | T11 dosya/asset kilidi | — |
+| 3 | T16 görev bazlı geri alma (bridge+panel) | T16 Editor tarafı (transaction gruplama) |
+| 4 | T19 çökme sonrası kurtarma | — |
+| 5 | T21b son güvenlik kontrolü (Claude) + S4/S5 | — |
+| 6 | T20 paketleme + temiz kurulum testi → **v0.2.0** | — |
+| Ertelendi | T12, T13, T14 | — |
 
 **Dosya sahipliği (paralel çalışırken):**
 - **C (Codex):** `Plugins/MotionSmithNexus/Bridge/`, `Private/Widgets/`, `Private/Bridge/`, `MotionSmithNexusModule.cpp`, `Build.cs`, `.uplugin`, README'ler, `LaunchTest.ps1`
@@ -51,14 +65,14 @@
 **İş (kullanıcı):** Editor'de panelden onay kartını, önizleme tablosunu, tool çağrısı satırlarını, provider "neden" etiketlerini, Project Settings › MotionSmith Nexus sayfasını gözle kontrol et; ekran görüntüsüyle C'ye ilet. C düzeltir.
 **Kabul:** Kullanıcı onayı.
 
-### T06 ⬜ Gerçek AI → MCP → Editor (Kullanıcı + C)
+### T06 ✅ Gerçek AI → MCP → Editor (Kullanıcı + C)
 **Kullanıcı tekrar testi:** Codex read-only → Allow edits / resume düzeltmesi sonrası testler başarılı bildirildi. Codex için bu regresyonun canlı kabulü tamam; Claude Code ve T06'nın tüm senaryo kapsamı ayrıca doğrulanmadığından faz kapanışı yapılmadı.
 **2026-10-12 — Read-only → write resume ayrışması:** Gerçek CLI rollout'unda ikinci istek write talimatı içerirken turn_context sandbox_policy read-only kaldı; bu tur Nexus yerine codex_apps kullanıldı. Codex resume çağrısında izin/MCP config override'ları doğrudan alt komuta taşındı; güncel sandbox_mode açıkça verilir, nexus enabled/required olur ve bu adapter sürecinde features.apps kapalıdır. 45/45 bridge testi ve kurulu CLI --help argüman parse kontrolü PASS; gerçek AI read→write tekrar kabulü çalıştırılmadı. T06 açık.
 **Ön koşul:** `claude auth login`. Codex kredisi.
 **İş:** Panelden Claude Code ve Codex'e sırayla: (1) "LS_NexusTest sequence'inin özetini çıkar", (2) "Nexus_TestCube'u 200 birim yukarı taşı" (onay kartı çıkmalı), (3) "Yeni bir sequence oluştur, küreye 0-60-120 frame zıplama animasyonu ver, kamera ekle". Hataları C düzeltir.
 **Kabul:** İki provider da tool'ları kendisi seçip çağırıyor; yazmalar onaydan geçiyor; Ctrl+Z tek adımda geri alıyor. → **Phase 2 çıkış kriteri.**
 
-### T07 ⬜ Phase 1 kabul testi (Kullanıcı)
+### T07 ✅ Phase 1 kabul testi (Kullanıcı)
 `docs/phases/phase-1-mvp.md` → 1.1 listesi (sohbet, Stop, yeniden açıp devam, Team review, tarayıcı relay). Bulgular → C.
 **Kabul:** 1.1 tamamen işaretli → Phase 1 ✅.
 
@@ -67,7 +81,7 @@
 **Kabul:** Panelden Gemini CLI ile read-only sohbet + MCP tool çağrısı.
 **Doğrulama (2026-10-13, Codex):** Gemini CLI native adapter (`id: "gemini"`, `transport: "gemini"`) `providers.json`, `providers.py` ve `state.py` içine entegre edildi. Yürütülebilir dosya (`agy.exe` / `gemini.exe`) otomatik keşfediliyor (makinede `LOCALAPPDATA/agy/bin/agy.exe` v1.3.0 tespit edildi). ADR-001 gereğince `GEMINI_` ve `GOOGLE_` API key ortam değişkenleri temizleniyor; `agy models` üzerinden hesap oturumu (`google`) doğrulanıyor; API key girişleri reddediliyor. Model kataloğu dinamik olarak CLI'dan okunuyor (`gemini-3.8-flash-high/medium/low`, `claude-*`, `gpt-oss-*`). `build_command` MCP Nexus konfigürasyonunu `~/.gemini/config/mcp_config.json` ile senkronize ediyor; stream-json olayları (`init`, `step_update`, `result`) tool_call / tool_result / message olarak normalize ediliyor. Panel C++ arayüzünde Gemini speaker ve tooltip desteği eklendi. UBT UE 5.8 derlemesi uyarısız başarılı (`Result: Succeeded`). 50/50 bridge testi PASS.
 
-### T09 ⬜ Bağlam: sürükle-bırak + bağlam bütçesi (C) — Paralel: T08 ile
+### T09 ✅ Bağlam: sürükle-bırak + bağlam bütçesi (C) — kod commit `2c436d6`, lider incelemesi OK (2026-10-14): yalnız asset/actor referansı eklenir (dosya içeriği değil); 32 KB bütçe geçerli JSON'u koruyarak kırpar. Görsel kabul (chip görünümü) kullanıcıda.
 **İş:** Content Browser/Outliner'dan panele sürükle-bırak → bağlama ekle (chip olarak görünür, kaldırılabilir). Bağlam boyutu bütçesi (ör. 32 KB), aşılırsa özetle/kes ve kullanıcıya göster.
 **Kabul:** Sürüklenen asset agent'a ulaşıyor; büyük bağlam hatasız kırpılıyor.
 
@@ -104,10 +118,13 @@ Bir yanıttan "şu agent'a devret": özet + dosya listesi + bulgular yeni görev
 
 ## Phase 4 — Advanced (`docs/phases/phase-4-advanced.md`)
 
-### T16 ⬜ Görev bazlı geri alma + Git (C + G)
+### T16 ⬜ Görev bazlı geri alma — **tasarım ✅ (Claude, 2026-10-14): [T16-design.md](T16-design.md)** (Gemini: Editor tarafı A1–A5 · Codex: bridge/panel B1–B5)
 Görev başında checkpoint (git varsa commit/stash; yoksa değişen dosyaların kopyası); Editor tarafında görevin transaction'larını gruplayıp tek "görevi geri al". Değişen dosyalar listesi, commit mesajı önerisi.
 
-### T17 ⬜ PIE otomasyonu (G)
+### T17 🔨 PIE otomasyonu (G) — lider incelemesi (2026-10-14): `start_pie`/`stop_pie` OK; **`run_automation_tests` düzeltme gerekiyor:**
+- **T17-fix-1 (sınıf):** `run_automation_tests` Read → **Write** (testler harita açar, asset oluşturur/kaydeder → onaysız çalışmamalı).
+- **T17-fix-2 (yanlış PASS):** Testler game thread'de senkron, Editor tick etmeden ≤100 latent pompa ile koşuyor; latent testler (map yükleme, bekleme) yarıda `DequeueAllCommands` ile kesilip hata loglanmadıysa **geçti** raporlanıyor, Editor de donuyor. Asenkron yap: `run_automation_tests` (Write) bir çalıştırma başlatır ve `run_id` döner (Automation Controller veya `Automation RunTests` komutu, Editor tick ederek koşar); yeni `get_automation_results` (Read, `run_id`) durum/sonuçları döner. Yarıda kesilen test asla PASS sayılmaz (`aborted`).
+- **Kabul:** Latent bir motor testi (ör. harita yükleyen) gerçek sonucuyla raporlanıyor; çalışma sırasında Editor donmuyor; script'te pozitif + geçersiz filtre testi.
 `start_pie`, `stop_pie`, `run_automation_tests` (filtre) tool'ları; sonuç raporu.
 
 ### T18 ⬜ Görsel bağlam (G + C)
@@ -120,9 +137,9 @@ Editor açılışında yarım görev/onay raporu ve devam seçeneği.
 
 ## Yayın hazırlığı
 
-### T20 ⬜ Paketleme ve dağıtım (C)
+### T20 🔨 Paketleme ve dağıtım (C) — hazırlık ✅ (Claude, 2026-10-14): kontrol listesi [T20-release-checklist.md](T20-release-checklist.md), `CHANGELOG.md`, FilterPlugin düzeltmesi
 `RunUAT BuildPlugin` ile paket; `FilterPlugin.ini` doğrulama (test dosyaları dışarıda); temiz bir projeye kopyalayıp sıfırdan kurulum testi (yalnızca klasör kopyala + Editor aç + CLI login). Sürüm 0.2.0, CHANGELOG.
 **Kabul:** Temiz projede kurulum dokümandaki adımlarla çalışıyor.
 
-### T21 ⬜ Güvenlik gözden geçirmesi (C)
+### T21 🔨 Güvenlik gözden geçirmesi — inceleme ✅ (Claude, 2026-10-14), düzeltmeler bekliyor: [T21-security-review.md](T21-security-review.md)
 Token işleme, loopback/Origin, MCP argüman doğrulama, izinli yollar, destructive tool politikası (açılacaksa ADR). `docs/DECISIONS.md`'ye sonuç.
