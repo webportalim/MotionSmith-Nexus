@@ -30,6 +30,10 @@
 #include "Policies/CondensedJsonPrintPolicy.h"
 #include "DragAndDrop/AssetDragDropOp.h"
 #include "DragAndDrop/ActorDragDropOp.h"
+#include "Widgets/Images/SImage.h"
+#include "Brushes/SlateDynamicImageBrush.h"
+#include "ImageUtils.h"
+#include "Misc/Base64.h"
 
 namespace NexusVisual
 {
@@ -439,6 +443,10 @@ void SNexusPanel::Construct(const FArguments&)
                             + SVerticalBox::Slot().AutoHeight()
                             [ SAssignNew(ContextChips, SWrapBox).UseAllottedSize(true) ]
                             + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
+                            [ SNew(SButton).ButtonStyle(&QuietButtonStyle).Text(FText::FromString(TEXT("Viewport görüntüsü ekle")))
+                                .IsEnabled_Lambda([this]() { return bBridgeOnline && Selected && Selected->bSupportsImages && !bCaptureBusy && !bSubmitting && Turns.IsEmpty() && !bHistoryBusy && !bTaskActionBusy && CaptureThumbnails.Num() < 4; })
+                                .OnClicked(this, &SNexusPanel::CaptureViewport) ]
+                            + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
                             [ SNew(STextBlock).Font(Font(9)).ColorAndOpacity(Gold).AutoWrapText(true)
                                 .Text_Lambda([this]() { return FText::FromString(ContextBudgetStatus); }) ]
                             + SVerticalBox::Slot().AutoHeight()
@@ -473,12 +481,12 @@ void SNexusPanel::Construct(const FArguments&)
                                     .Text_Lambda([this]() { return FText::FromString(Status); }) ]
                                 + SHorizontalBox::Slot().AutoWidth().Padding(8, 0, 0, 0)
                                 [ SNew(SButton).ButtonStyle(&QuietButtonStyle)
-                                    .IsEnabled_Lambda([this]() { return bBridgeOnline && Turns.IsEmpty() && !bSubmitting && !bRefreshing && !bHistoryBusy && !bTaskActionBusy; })
+                                    .IsEnabled_Lambda([this]() { return bBridgeOnline && Turns.IsEmpty() && !bSubmitting && !bRefreshing && !bHistoryBusy && !bTaskActionBusy && !bCaptureBusy; })
                                     .OnClicked_Lambda([this]() { return Send(true); })
                                     [ SNew(STextBlock).Text(FText::FromString(TEXT("Team review"))).Font(Font(9)).ColorAndOpacity(Text) ] ]
                                 + SHorizontalBox::Slot().AutoWidth().Padding(8, 0, 0, 0)
                                 [ SNew(SButton).ButtonStyle(&PrimaryButtonStyle)
-                                    .IsEnabled_Lambda([this]() { return !Turns.IsEmpty() || (bBridgeOnline && Selected && Selected->bAvailable && !bSubmitting && !bRefreshing && !bHistoryBusy && !bTaskActionBusy); })
+                                    .IsEnabled_Lambda([this]() { return !Turns.IsEmpty() || (bBridgeOnline && Selected && Selected->bAvailable && !bSubmitting && !bRefreshing && !bHistoryBusy && !bTaskActionBusy && !bCaptureBusy); })
                                     .OnClicked_Lambda([this]() { return Turns.IsEmpty() ? Send(false) : Cancel(); })
                                     [ SNew(STextBlock).Font(Font(10, true)).ColorAndOpacity(Color(TEXT("17140C")))
                                         .Text_Lambda([this]() { return FText::FromString(Turns.IsEmpty() ? TEXT("Send") : TEXT("Stop")); }) ] ] ]
@@ -555,6 +563,8 @@ void SNexusPanel::Construct(const FArguments&)
                                         + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 10)
                                         [ SNew(SButton).ButtonStyle(&QuietButtonStyle).Text(FText::FromString(TEXT("Refresh context")))
                                             .OnClicked_Lambda([this]() { RefreshContextPreview(); return FReply::Handled(); }) ]
+                                        + SVerticalBox::Slot().AutoHeight()
+                                        [ SAssignNew(CapturePreview, SWrapBox).UseAllottedSize(true) ]
                                         + SVerticalBox::Slot().AutoHeight()
                                         [ SAssignNew(ContextPreviewBox, SMultiLineEditableTextBox).Style(&CodeStyle).IsReadOnly(true).AutoWrapText(true) ] ]
                                 ]
@@ -687,6 +697,7 @@ void SNexusPanel::OnProviders(bool bOk, const TSharedPtr<FJsonObject>& Data, con
         Entry->TryGetBoolField(TEXT("installed"), Provider->bInstalled);
         Entry->TryGetBoolField(TEXT("available"), Provider->bAvailable);
         Entry->TryGetBoolField(TEXT("can_write"), Provider->bCanWrite);
+        Entry->TryGetBoolField(TEXT("supports_images"), Provider->bSupportsImages);
         Entry->TryGetBoolField(TEXT("manual_model"), Provider->bManualModel);
         auto DefaultModel = MakeShared<FNexusModel>();
         DefaultModel->Label = TEXT("Default");
@@ -731,7 +742,7 @@ void SNexusPanel::OnProviders(bool bOk, const TSharedPtr<FJsonObject>& Data, con
 
 FReply SNexusPanel::Send(bool bBroadcast)
 {
-    if (bSubmitting || !Turns.IsEmpty() || bRefreshing || bHistoryBusy || bTaskActionBusy) return FReply::Handled();
+    if (bSubmitting || !Turns.IsEmpty() || bRefreshing || bHistoryBusy || bTaskActionBusy || bCaptureBusy) return FReply::Handled();
     if (!bBridgeOnline) { Status = TEXT("Start the local bridge, then refresh connections."); return FReply::Handled(); }
     const FString Prompt = PromptBox->GetText().ToString().TrimStartAndEnd();
     if (Prompt.IsEmpty()) { Status = TEXT("Enter a message"); return FReply::Handled(); }
@@ -823,6 +834,7 @@ EActiveTimerReturnType SNexusPanel::Poll(double, float)
     PollApprovals();
     PollRecovery();
     PollTasks();
+    PollCapture();
     TArray<FString> Ids;
     Turns.GetKeys(Ids);
     for (const FString& Id : Ids)
@@ -1269,11 +1281,141 @@ FReply SNexusPanel::OnDrop(const FGeometry&, const FDragDropEvent& Event)
     return FReply::Handled();
 }
 
+FReply SNexusPanel::CaptureViewport()
+{
+    if (bCaptureBusy || bSubmitting || !Turns.IsEmpty() || !bBridgeOnline || !Selected || !Selected->bSupportsImages || CaptureThumbnails.Num() >= 4) return FReply::Handled();
+    bCaptureBusy = true;
+    CaptureConversation = Conversation;
+    auto Body = MakeShared<FJsonObject>();
+    Body->SetStringField(TEXT("tool"), TEXT("capture_viewport"));
+    auto Arguments = MakeShared<FJsonObject>();
+    Arguments->SetStringField(TEXT("filename"), TEXT("panel_") + FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT(".png"));
+    Body->SetObjectField(TEXT("arguments"), Arguments);
+    Status = TEXT("Viewport görüntüsü alınıyor…");
+    Bridge->Post(TEXT("/v1/editor/calls"), Body, FNexusResponse::CreateSPLambda(this,
+        [this](bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error)
+        {
+            if (!bOk || !Data->TryGetStringField(TEXT("id"), CaptureCall))
+            { bCaptureBusy = false; Status = TEXT("Görüntü alınamadı: ") + Error; }
+        }));
+    return FReply::Handled();
+}
+
+void SNexusPanel::PollCapture()
+{
+    if (CaptureCall.IsEmpty() || bCapturePolling || !bBridgeOnline) return;
+    bCapturePolling = true;
+    Bridge->Get(TEXT("/v1/editor/calls/") + CaptureCall, FNexusResponse::CreateSPLambda(this,
+        [this](bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error)
+        {
+            bCapturePolling = false;
+            if (!bOk)
+            {
+                Status = TEXT("Görüntü sonucu alınamadı: ") + Error;
+                if (Error == TEXT("Unknown tool call")) { CaptureCall.Empty(); bCaptureBusy = false; }
+                return;
+            }
+            FString State;
+            Data->TryGetStringField(TEXT("status"), State);
+            if (State != TEXT("completed") && State != TEXT("failed")) return;
+            CaptureCall.Empty();
+            const TSharedPtr<FJsonObject>* Result;
+            const TSharedPtr<FJsonObject>* Details;
+            FString Filename;
+            if (!Data->TryGetObjectField(TEXT("result"), Result) || State == TEXT("failed") ||
+                !(*Result)->TryGetObjectField(TEXT("data"), Details) || !(*Details)->TryGetStringField(TEXT("filename"), Filename))
+            {
+                Status = TEXT("Görüntü alınamadı.");
+                if (Data->TryGetObjectField(TEXT("result"), Result)) (*Result)->TryGetStringField(TEXT("error"), Status);
+                bCaptureBusy = false; return;
+            }
+            auto Body = MakeShared<FJsonObject>();
+            Body->SetStringField(TEXT("path"), Filename);
+            Bridge->Post(TEXT("/v1/captures/read"), Body, FNexusResponse::CreateSPLambda(this,
+                [this](bool bRead, const TSharedPtr<FJsonObject>& Image, const FString& Failure)
+                {
+                    bCaptureBusy = false;
+                    if (CaptureConversation != Conversation) return;
+                    if (!bRead) { Status = TEXT("Görüntü reddedildi: ") + Failure; return; }
+                    AddCapture(Image);
+                }));
+        }));
+}
+
+void SNexusPanel::AddCapture(const TSharedPtr<FJsonObject>& Data)
+{
+    FString Encoded, Filename, Hash;
+    if (!Data->TryGetStringField(TEXT("data"), Encoded) || Encoded.Len() > 7 * 1024 * 1024 ||
+        !Data->TryGetStringField(TEXT("sha256"), Hash) || Hash.Len() != 64 ||
+        !Data->TryGetStringField(TEXT("filename"), Filename) || Filename.Contains(TEXT("/")) || Filename.Contains(TEXT("\\")) || Filename.Contains(TEXT(":")))
+    { Status = TEXT("Geçersiz görüntü yanıtı."); return; }
+    TArray<uint8> PNG;
+    if (!FBase64::Decode(Encoded, PNG) || PNG.Num() < 24 || PNG.Num() > 5 * 1024 * 1024 || FMemory::Memcmp(PNG.GetData(), "\x89PNG\r\n\x1a\n", 8) != 0)
+    { Status = TEXT("Geçersiz PNG görüntüsü."); return; }
+    auto Dimension = [&PNG](int32 Start) -> uint32
+    { return (uint32(PNG[Start]) << 24) | (uint32(PNG[Start + 1]) << 16) | (uint32(PNG[Start + 2]) << 8) | PNG[Start + 3]; };
+    const uint32 Width = Dimension(16), Height = Dimension(20);
+    if (!Width || !Height || Width > 8192 || Height > 8192 || uint64(Width) * Height > 16 * 1024 * 1024)
+    { Status = TEXT("PNG boyut sınırı aşıldı."); return; }
+    FImage Image;
+    if (!FImageUtils::DecompressImage(PNG.GetData(), PNG.Num(), Image) || static_cast<uint32>(Image.SizeX) != Width || static_cast<uint32>(Image.SizeY) != Height)
+    { Status = TEXT("PNG küçük resmi çözülemedi."); return; }
+    const double Scale = FMath::Min(1.0, FMath::Min(240.0 / Width, 140.0 / Height));
+    FImage Thumbnail(FMath::Max(1, FMath::RoundToInt(Width * Scale)), FMath::Max(1, FMath::RoundToInt(Height * Scale)), ERawImageFormat::BGRA8, EGammaSpace::sRGB);
+    FImageCore::ResizeImage(Image, Thumbnail);
+    TArray<uint8> Pixels;
+    Pixels.Append(Thumbnail.RawData.GetData(), static_cast<int32>(Thumbnail.RawData.Num()));
+    auto Brush = FSlateDynamicImageBrush::CreateWithImageData(
+        FName(*(TEXT("NexusCapture_") + FGuid::NewGuid().ToString(EGuidFormats::Digits))), FVector2D(Thumbnail.SizeX, Thumbnail.SizeY), Pixels);
+    if (!Brush) { Status = TEXT("Küçük resim kaynağı oluşturulamadı."); return; }
+    CaptureThumbnails.Add(Filename, Brush);
+    auto Attachment = MakeShared<FJsonObject>();
+    Attachment->SetStringField(TEXT("kind"), TEXT("image"));
+    Attachment->SetStringField(TEXT("path"), Filename);
+    Attachment->SetStringField(TEXT("label"), Filename);
+    Attachment->SetStringField(TEXT("sha256"), Hash);
+    Attachment->SetNumberField(TEXT("width"), Width);
+    Attachment->SetNumberField(TEXT("height"), Height);
+    ContextAttachments.RemoveAll([&Filename](const auto& Value) { return Value->AsObject()->GetStringField(TEXT("path")) == Filename; });
+    ContextAttachments.Add(MakeShared<FJsonValueObject>(Attachment));
+    RebuildContextChips(); InvalidateContextPreview();
+    DetailsPage = TEXT("Context");
+    RefreshContextPreview();
+    Status = TEXT("Viewport görüntüsü eklendi.");
+}
+
+void SNexusPanel::RebuildCapturePreview()
+{
+    if (!CapturePreview) return;
+    CapturePreview->ClearChildren();
+    const TArray<TSharedPtr<FJsonValue>>* Attachments;
+    if (!ContextPreview || !ContextPreview->TryGetArrayField(TEXT("attachments"), Attachments)) return;
+    for (const auto& Value : *Attachments)
+    {
+        const auto Entry = Value->AsObject();
+        FString Kind, Path;
+        if (!Entry || !Entry->TryGetStringField(TEXT("kind"), Kind) || Kind != TEXT("image") || !Entry->TryGetStringField(TEXT("path"), Path)) continue;
+        const auto Thumbnail = CaptureThumbnails.FindRef(Path);
+        if (!Thumbnail) continue;
+        CapturePreview->AddSlot().Padding(0, 0, 8, 8)
+        [ SNew(SVerticalBox)
+            + SVerticalBox::Slot().AutoHeight()
+            [ SNew(SBox).WidthOverride(Thumbnail->ImageSize.X).HeightOverride(Thumbnail->ImageSize.Y)
+                [ SNew(SImage).Image_Lambda([Thumbnail]() { return Thumbnail.Get(); }) ] ]
+            + SVerticalBox::Slot().AutoHeight()
+            [ SNew(STextBlock).Text(FText::FromString(Path)).AutoWrapText(true) ] ];
+    }
+}
+
 void SNexusPanel::RebuildContextChips()
 {
     using namespace NexusVisual;
     if (!ContextChips) return;
     ContextChips->ClearChildren();
+    TSet<FString> ImagePaths;
+    for (const auto& Entry : ContextAttachments)
+        if (Entry->AsObject()->GetStringField(TEXT("kind")) == TEXT("image")) ImagePaths.Add(Entry->AsObject()->GetStringField(TEXT("path")));
+    for (auto It = CaptureThumbnails.CreateIterator(); It; ++It) if (!ImagePaths.Contains(It.Key())) It.RemoveCurrent();
     for (const auto& Entry : ContextAttachments)
     {
         const auto Data = Entry->AsObject();
@@ -1317,6 +1459,7 @@ void SNexusPanel::RefreshContextPreview()
     FString Json;
     FJsonSerializer::Serialize(ContextPreview.ToSharedRef(), TJsonWriterFactory<TCHAR, TPrettyJsonPrintPolicy<TCHAR>>::Create(&Json));
     ContextPreviewBox->SetText(FText::FromString(Json));
+    RebuildCapturePreview();
 }
 
 void SNexusPanel::InvalidateContextPreview()
@@ -1324,6 +1467,7 @@ void SNexusPanel::InvalidateContextPreview()
     ContextPreview.Reset();
     ContextBudgetStatus.Empty();
     if (ContextPreviewBox) ContextPreviewBox->SetText(FText::FromString(TEXT("No captured preview. Refresh to inspect context before the next request.")));
+    RebuildCapturePreview();
 }
 
 FString SNexusPanel::BuildToolActivityText() const

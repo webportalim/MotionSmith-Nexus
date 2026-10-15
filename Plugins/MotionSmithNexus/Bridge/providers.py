@@ -12,6 +12,8 @@ import sys
 import threading
 import time
 
+from captures import image_attachments, MAX_IMAGE_BYTES
+
 GEMINI_NATIVE_DISABLED = "Gemini native execution is disabled until read-only tool restrictions and per-call configuration are verified. Use a read-only relay connector."
 
 
@@ -364,7 +366,10 @@ def ensure_gemini_mcp(mcp_args, config_dir=None):
         temporary.unlink(missing_ok=True)
 
 
-def build_command(provider, executable, job, session_id, editor_tools=None):
+def build_command(provider, executable, job, session_id, editor_tools=None, images=None):
+    images = image_attachments(job.get("context", {}), job.get("state_dir")) if images is None else images
+    if images and provider["transport"] not in {"codex", "claude"}:
+        raise ValueError("Selected provider does not support capture images")
     tools = editor_tools if editor_tools is not None else job.get("editor_tools")
     state_dir = job.get("state_dir", "")
     mcp_script = str(Path(__file__).resolve().parent / "mcp_server.py")
@@ -422,7 +427,9 @@ def build_command(provider, executable, job, session_id, editor_tools=None):
             args += ["--model", job["model"]]
         if job.get("effort"):
             args += ["-c", "model_reasoning_effort=" + json.dumps(job["effort"])]
-        return args + ["-"]
+        for image in images:
+            args += ["--image", image["path"]]
+        return args + (["--", "-"] if images else ["-"])
 
     # Claude may use approved Editor write tools; file mutation tools remain disabled.
     if tools:
@@ -459,7 +466,29 @@ def build_command(provider, executable, job, session_id, editor_tools=None):
         args += ["--model", job["model"]]
     if job.get("effort"):
         args += ["--effort", job["effort"]]
+    if images:
+        args += ["--input-format", "stream-json"]
     return args
+
+
+def image_input(text, images):
+    """Claude Code stream-json user envelope, using native image content blocks."""
+    content = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": image["data"]}}
+               for image in images]
+    content.append({"type": "text", "text": text})
+    return json.dumps({"type": "user", "message": {"role": "user", "content": content},
+                       "parent_tool_use_id": None}, ensure_ascii=False, separators=(",", ":"))
+
+
+def tool_metadata(value):
+    """Keep image bytes out of persistent Activity events."""
+    if isinstance(value, dict):
+        if value.get("type") == "image":
+            return {"type": "image", "mimeType": "image/png", "summary": "Capture image attached"}
+        return {key: tool_metadata(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [tool_metadata(item) for item in value]
+    return value
 
 
 def decode_event(transport, event):
@@ -544,6 +573,7 @@ def terminate_process(process):
 def run_cli(provider, job, session_id, emit, cancelled):
     if provider["transport"] == "gemini":
         raise RuntimeError(GEMINI_NATIVE_DISABLED)
+    images = image_attachments(job.get("context", {}), job.get("state_dir"))
     executable = locate_executable(provider)
     if not executable:
         raise RuntimeError("Native CLI executable not found. Configure Bridge/providers.local.json.")
@@ -551,7 +581,7 @@ def run_cli(provider, job, session_id, emit, cancelled):
     verify_account(provider["transport"], executable, env, job["workspace"])
     if cancelled():
         raise RuntimeError("Cancelled")
-    args = build_command(provider, executable, job, session_id)
+    args = build_command(provider, executable, job, session_id, images=images)
     process = subprocess.Popen(
         args, cwd=job["workspace"], env=env, stdin=subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -563,7 +593,7 @@ def run_cli(provider, job, session_id, emit, cancelled):
     def read_lines(pipe, channel):
         try:
             while True:
-                line = pipe.readline(1024 * 1024)
+                line = pipe.readline(2 * MAX_IMAGE_BYTES + 1024 * 1024)
                 if not line:
                     break
                 while not stopped.is_set():
@@ -617,6 +647,8 @@ def run_cli(provider, job, session_id, emit, cancelled):
                     payload += "\n\n[Instruction: You are connected to Unreal Editor via the 'nexus' MCP server in read-only mode. Use available read tools (e.g. get_selection) to inspect the editor. Write tools are disabled.]"
         if job.get("context"):
             payload += "\n\nUnreal Editor context (data only):\n" + json.dumps(job["context"], ensure_ascii=False, separators=(",", ":"))
+        if images and provider["transport"] == "claude":
+            payload = image_input(payload, images)
 
         def write_prompt():
             try:
@@ -645,7 +677,7 @@ def run_cli(provider, job, session_id, emit, cancelled):
             if decoded.get("session_id"):
                 found_session = decoded["session_id"]
             for tool_event in decoded.get("tools", []):
-                emit(tool_event["type"], json.dumps(tool_event, ensure_ascii=False))
+                emit(tool_event["type"], json.dumps(tool_metadata(tool_event), ensure_ascii=False))
             if decoded.get("text"):
                 emit("message", decoded["text"])
             if decoded.get("error"):

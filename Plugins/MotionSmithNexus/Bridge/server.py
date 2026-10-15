@@ -15,6 +15,7 @@ import time
 from urllib.parse import parse_qs, urlsplit, unquote
 
 from state import NexusState, write_json
+from captures import read_capture
 
 MAX_BODY = 256 * 1024
 
@@ -193,6 +194,8 @@ class NexusHandler(BaseHTTPRequestHandler):
                 return
             if path == "/v1/jobs":
                 result = {"jobs": state.submit(body)}
+            elif path == "/v1/captures/read":
+                result = read_capture(state.directory, body.get("path"))
             elif path.startswith("/v1/recovery/") and path.endswith(("/rerun", "/dismiss")):
                 result = state.resolve_recovery(unquote(path.split("/")[3]), rerun=path.endswith("/rerun"))
             elif path == "/v1/editor/catalog":

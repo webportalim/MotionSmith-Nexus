@@ -10,6 +10,7 @@ class SEditableTextBox;
 class SScrollBox;
 class SVerticalBox;
 class SWrapBox;
+struct FSlateDynamicImageBrush;
 
 struct FNexusModel
 {
@@ -27,6 +28,7 @@ struct FNexusProvider
     bool bInstalled = false;
     bool bAvailable = false;
     bool bCanWrite = false;
+    bool bSupportsImages = false;
     bool bManualModel = false;
     TArray<TSharedPtr<FNexusModel>> Models;
 };
@@ -118,6 +120,10 @@ private:
     TSharedRef<SWidget> BuildMessageBody(const FString& Body);
     TSharedRef<FJsonObject> CaptureRequestContext();
     void RebuildContextChips();
+    FReply CaptureViewport();
+    void PollCapture();
+    void AddCapture(const TSharedPtr<FJsonObject>& Data);
+    void RebuildCapturePreview();
     void RefreshContextPreview();
     void InvalidateContextPreview();
     FReply NewConversation();
@@ -166,6 +172,10 @@ private:
     TSharedPtr<FJsonObject> ContextPreview;
     TArray<TSharedPtr<FJsonValue>> ContextAttachments;
     TSharedPtr<SWrapBox> ContextChips;
+    TSharedPtr<SWrapBox> CapturePreview;
+    TMap<FString, TSharedPtr<FSlateDynamicImageBrush>> CaptureThumbnails;
+    FString CaptureCall, CaptureConversation;
+    bool bCaptureBusy = false, bCapturePolling = false;
     FString ContextBudgetStatus;
     bool bSubmittingWrites = false;
     TMap<FString, FString> ModelChoices, EffortChoices;

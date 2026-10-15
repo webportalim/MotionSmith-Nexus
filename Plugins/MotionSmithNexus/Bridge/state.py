@@ -14,6 +14,7 @@ import uuid
 from providers import run_cli, model_catalog, validate_model, connection_details, connection_error, GEMINI_NATIVE_DISABLED
 from editor_channel import EditorToolQueue
 from task_files import capture_files, finish_files, restore_files
+from captures import image_attachments
 
 TERMINAL = {"completed", "failed", "cancelled"}
 RELAY_TTL = 180
@@ -459,6 +460,7 @@ class NexusState:
                 details.update(available=False, status="Native execution disabled", last_error=GEMINI_NATIVE_DISABLED)
             result.append({"id": provider["id"], "label": provider.get("label", provider["id"]),
                            "transport": provider["transport"], "can_write": provider["transport"] in {"codex", "claude"},
+                           "supports_images": provider["transport"] in {"codex", "claude"},
                            "models": model_catalog(provider, refresh=refresh), "manual_model": relay, **details})
         return result
 
@@ -486,7 +488,21 @@ class NexusState:
             workspace = str(workspace_path)
         except OSError:
             raise ValueError("workspace must be an existing directory")
-        context = trim_context(request.get("context", {}))
+        raw_context = request.get("context", {})
+        if not isinstance(raw_context, dict):
+            raise ValueError("Invalid context")
+        images = image_attachments(raw_context, self.directory)
+        if images:
+            raw_context = copy.deepcopy(raw_context)
+            validated_images = iter(images)
+            for index, entry in enumerate(raw_context["attachments"]):
+                if isinstance(entry, dict) and entry.get("kind") == "image":
+                    image = next(validated_images)
+                    raw_context["attachments"][index] = {"kind": "image", "path": image["filename"],
+                        "label": image["filename"], "width": image["width"], "height": image["height"], "sha256": image["sha256"]}
+        context = trim_context(raw_context)
+        if len(image_attachments(context, self.directory)) != len(images):
+            raise ValueError("Context budget removed image attachments; reduce context")
         self.expire()
         with self.lock:
             active = [j for j in self.jobs.values() if j["status"] not in TERMINAL]
@@ -501,6 +517,8 @@ class NexusState:
             for identifier in identifiers:
                 if identifier not in self.providers:
                     raise ValueError("Unknown provider: " + identifier)
+                if images and self.providers[identifier]["transport"] not in {"codex", "claude"}:
+                    raise ValueError("Selected provider does not support capture images: " + identifier)
                 if self.providers[identifier]["transport"] == "gemini":
                     raise ValueError(GEMINI_NATIVE_DISABLED)
                 validated[identifier] = validate_model(self.providers[identifier], selections.get(identifier, {}))

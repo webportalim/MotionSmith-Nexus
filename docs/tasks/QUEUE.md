@@ -127,7 +127,7 @@ Görev başında checkpoint (git varsa commit/stash; yoksa değişen dosyaların
 - **Kabul:** Latent bir motor testi (ör. harita yükleyen) gerçek sonucuyla raporlanıyor; çalışma sırasında Editor donmuyor; script'te pozitif + geçersiz filtre testi.
 `start_pie`, `stop_pie`, `run_automation_tests` (filtre) tool'ları; sonuç raporu.
 
-### T18 ⬜ Görsel bağlam (G + C)
+### T18 🔨 Görsel bağlam (G + C) — bridge/panel kodu tamam (Codex, 2026-10-15): 89/89 bridge testi; UE 5.8 compile/link uyarısız PASS; canlı Editor capture/MCP/yol güvenliği ve kurulu CLI seçenekleri 20/20 PASS. Panel görsel kabulü ve gerçek AI görüntü yorumu bekliyor. Gemini'nin Tools/Scripts değişiklikleri Codex commit'ine alınmadı.
 `capture_viewport` (PNG, Saved altına), Sequencer belirli frame görüntüsü; görsel destekleyen provider'a ek olarak gönderme (C).
 
 ### T19 ✅ Çökme sonrası kurtarma (C) — lider incelemesi OK (2026-10-15, `11dbc8c`): yeniden çalıştırma yalnız kullanıcı + Editor kimliği, write'lar yeniden onaydan geçer, otomatik yeniden çalıştırma yok. Görsel kabul kullanıcıda.

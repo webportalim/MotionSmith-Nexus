@@ -100,7 +100,7 @@ Durum simgeleri için bkz. [README.md](README.md). Fazlar için bkz. [ROADMAP.md
 - [ ] Content Browser'dan panele drag & drop ile bağlam ekleme
 - [x] Bağlam önizleme: gönderilmeden önce ne gönderileceğinin görülmesi
 - [ ] Büyük verinin filtrelenmesi (bağlam bütçesi, özetleme)
-- [ ] Viewport screenshot ekleme (Faz 4)
+- [x] Viewport screenshot ekleme (Faz 4, T18): panel capture düğmesi/küçük resim, Codex/Claude görsel girdisi ve capture MCP image blokları; 89 bridge testi + 20 canlı kontrol PASS. Panel görsel ve gerçek AI kabulü bekliyor.
 
 **Kabul:** Kullanıcı "bu ne?" diye sorduğunda agent seçili Actor/asset/sequence'i doğru tanıyor; gönderilen bağlam panelde görülebiliyor.
 

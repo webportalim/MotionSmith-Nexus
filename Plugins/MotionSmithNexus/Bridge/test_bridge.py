@@ -1,5 +1,6 @@
 """Focused transport and orchestration tests. No LLM calls or user-account access."""
 import http.client
+import base64
 import io
 import json
 import os
@@ -8,19 +9,22 @@ from pathlib import Path
 from types import SimpleNamespace
 import sys
 import subprocess
+import struct
 import tempfile
 import threading
 import time
 import unittest
+import zlib
 from unittest.mock import patch
 
 from connector import NexusRelayClient
 from editor_channel import EditorToolQueue
 from mcp_server import NexusMCPServer
-from providers import account_environment, build_command, decode_event, run_cli, verify_account, connection_details, connection_error, codex_model_catalog, gemini_model_catalog, ensure_gemini_mcp, locate_executable
+from providers import account_environment, build_command, decode_event, run_cli, verify_account, connection_details, connection_error, codex_model_catalog, gemini_model_catalog, ensure_gemini_mcp, locate_executable, image_input, tool_metadata
 from server import NexusServer, StateDirectoryLock, create_editor_token, editor_token_path, pairing_signature
 from state import NexusState, CONTEXT_BUDGET_BYTES, context_size, trim_context
 from task_files import capture_files, finish_files, restore_files, MAX_SNAPSHOT_BYTES
+from captures import read_capture, image_attachments, tool_capture, MAX_IMAGE_BYTES
 
 CONFIG = {
     "providers": [
@@ -34,6 +38,182 @@ CONFIG = {
 
 
 class BridgeTests(unittest.TestCase):
+    def capture_fixture(self, filename="viewport.png", width=2, height=1):
+        def chunk(kind, value):
+            return struct.pack(">I", len(value)) + kind + value + struct.pack(">I", zlib.crc32(kind + value))
+        png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+        png += chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00\xff\x00\xff\x00\xff")) + chunk(b"IEND", b"")
+        path = Path(self.directory.name) / "captures" / filename
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(png)
+        return path, png
+
+    def test_capture_reader_accepts_png_and_rejects_outside_paths_and_streams(self):
+        path, png = self.capture_fixture()
+        for reference in (path.name, str(path)):
+            image = read_capture(self.directory.name, reference)
+            self.assertEqual(base64.b64decode(image["data"]), png)
+            self.assertEqual((image["width"], image["height"], image["mime_type"]), (2, 1, "image/png"))
+        outside = Path(self.directory.name) / "outside.png"
+        outside.write_bytes(png)
+        invalid = [str(outside), "../outside.png", str(path.parent / ".." / "outside.png"),
+                   str(path) + ":secret", "viewport.png:secret", "http://example.com/image.png",
+                   "folder/viewport.png", "viewport.jpg", "\\\\server\\share\\viewport.png"]
+        for reference in invalid:
+            with self.subTest(reference=reference), self.assertRaises((OSError, ValueError)):
+                read_capture(self.directory.name, reference)
+        with self.assertRaises(ValueError):
+            tool_capture(self.directory.name, {"filename": path.name, "file_path": str(outside)})
+
+    def test_capture_reader_rejects_links_and_junction_attributes(self):
+        path, png = self.capture_fixture()
+        hardlink = path.with_name("hardlink.png")
+        os.link(path, hardlink)
+        with self.assertRaisesRegex(ValueError, "hard links"):
+            read_capture(self.directory.name, hardlink.name)
+        hardlink.unlink()
+        with patch("captures.Path.lstat", return_value=SimpleNamespace(st_mode=0o100644, st_file_attributes=0x400)):
+            with self.assertRaisesRegex(ValueError, "junctions"):
+                read_capture(self.directory.name, path.name)
+        link = path.with_name("link.png")
+        try:
+            link.symlink_to(path)
+        except OSError:
+            return  # Junction/reparse rejection is covered even without Windows symlink privilege.
+        with self.assertRaisesRegex(ValueError, "links"):
+            read_capture(self.directory.name, link.name)
+
+    def test_capture_reader_rejects_corrupt_oversized_and_huge_dimension_pngs(self):
+        path, png = self.capture_fixture()
+        for bad in (b"not a PNG", png[:-1], png[:40] + b"x" + png[41:], png + b"trailing bytes"):
+            path.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                read_capture(self.directory.name, path.name)
+        with path.open("wb") as stream:
+            stream.seek(MAX_IMAGE_BYTES)
+            stream.write(b"x")
+        with self.assertRaisesRegex(ValueError, "5 MB"):
+            read_capture(self.directory.name, path.name)
+        self.capture_fixture(width=9000)
+        with self.assertRaisesRegex(ValueError, "dimensions"):
+            read_capture(self.directory.name, path.name)
+        with self.assertRaisesRegex(ValueError, "four"):
+            image_attachments({"attachments": [{"kind": "image", "path": "viewport.png"}] * 5}, self.directory.name)
+
+    def test_image_provider_commands_and_claude_native_content_initial_and_resume(self):
+        path, png = self.capture_fixture()
+        job = {"mode": "read-only", "state_dir": self.directory.name,
+               "context": {"attachments": [{"kind": "image", "path": path.name}]}}
+        for session in ("", "existing-session"):
+            codex = build_command({"transport": "codex"}, "codex.exe", job, session)
+            self.assertEqual(codex[codex.index("--image") + 1], str(path))
+            self.assertEqual(codex[-2:], ["--", "-"])
+            claude = build_command({"transport": "claude"}, "claude.exe", job, session)
+            self.assertEqual(claude[claude.index("--input-format") + 1], "stream-json")
+            self.assertEqual("--resume" in claude, bool(session))
+            self.assertNotIn("--dangerously-skip-permissions", claude)
+        images = image_attachments(job["context"], self.directory.name)
+        envelope = json.loads(image_input("Bu görüntüyü incele", images))
+        self.assertEqual(envelope["type"], "user")
+        self.assertEqual(envelope["message"]["role"], "user")
+        content = envelope["message"]["content"]
+        self.assertEqual(base64.b64decode(content[0]["source"]["data"]), png)
+        self.assertEqual(content[0]["source"]["media_type"], "image/png")
+        self.assertEqual(content[1], {"type": "text", "text": "Bu görüntüyü incele"})
+        event = {"type": "tool_result", "data": {"content": [{"type": "image", "data": images[0]["data"]}]}}
+        self.assertNotIn(images[0]["data"], json.dumps(tool_metadata(event)))
+
+    def test_changed_preview_image_is_rejected_before_provider_process_starts(self):
+        path, _ = self.capture_fixture()
+        original = read_capture(self.directory.name, path.name)
+        self.capture_fixture(width=1)
+        job = {"prompt": "Inspect", "workspace": self.directory.name, "state_dir": self.directory.name,
+               "mode": "read-only", "context": {"attachments": [{"kind": "image", "path": path.name, "sha256": original["sha256"]}]}}
+        with patch("providers.subprocess.Popen") as process:
+            with self.assertRaisesRegex(ValueError, "changed after it was attached"):
+                run_cli({"transport": "codex"}, job, "", lambda *_: None, lambda: False)
+            process.assert_not_called()
+
+    def test_claude_image_stdin_reaches_real_child_without_llm(self):
+        path, png = self.capture_fixture()
+        child = Path(self.directory.name) / "image_cli.py"
+        child.write_text("import json,sys\nmessage=json.loads(sys.stdin.read())\n"
+                         "print(json.dumps({'type':'result','subtype':'success','result':json.dumps(message)}))\n", encoding="utf-8")
+        job = {"prompt": "Inspect viewport", "workspace": self.directory.name, "state_dir": self.directory.name,
+               "mode": "read-only", "deadline": time.time() + 5,
+               "context": {"attachments": [{"kind": "image", "path": path.name}]}}
+        events = []
+        with patch("providers.locate_executable", return_value=sys.executable), patch("providers.verify_account"), \
+             patch("providers.build_command", return_value=[sys.executable, str(child)]):
+            run_cli({"transport": "claude"}, job, "", lambda kind, text: events.append((kind, text)), lambda: False)
+        content = json.loads(events[0][1])["message"]["content"]
+        self.assertEqual(base64.b64decode(content[0]["source"]["data"]), png)
+        self.assertIn("Inspect viewport", content[1]["text"])
+
+    def test_image_jobs_validate_before_queuing_and_keep_only_metadata(self):
+        path, png = self.capture_fixture()
+        request = self.request(["codex", "browser.custom"])
+        request["context"] = {"attachments": [{"kind": "image", "path": path.name, "data": "discard"}]}
+        with self.assertRaisesRegex(ValueError, "does not support capture images"):
+            self.state.submit(request)
+        self.assertFalse(self.state.jobs)
+        request["providers"] = ["codex"]
+        request["context"]["attachments"][0]["path"] = str(path.parent.parent / path.name)
+        with self.assertRaises(ValueError):
+            self.state.submit(request)
+        self.assertFalse(self.state.jobs)
+        request["context"]["attachments"][0]["path"] = path.name
+        request["context"]["output_log"] = ["🙂" * 40000]
+        self.release.set()
+        identifier = self.state.submit(request)[0]["id"]
+        self.wait_terminal(identifier)
+        context = self.state.jobs[identifier]["context"]
+        self.assertEqual(context["attachments"][0]["path"], path.name)
+        self.assertNotIn("data", context["attachments"][0])
+        self.assertNotIn(base64.b64encode(png).decode(), json.dumps(self.state.jobs[identifier]))
+        self.assertLessEqual(context_size(context), CONTEXT_BUDGET_BYTES)
+
+    def test_mcp_capture_tools_return_images_and_reject_external_paths(self):
+        path, png = self.capture_fixture()
+        (Path(self.directory.name) / "bridge.json").write_text("{}", encoding="utf-8")
+        for tool in ("capture_viewport", "capture_sequence_frame"):
+            for filename in (path.name, "../outside.png"):
+                output = io.StringIO()
+                mcp = NexusMCPServer(state_dir=self.directory.name, stdout=output)
+                responses = [{"id": "capture-call"}, {"status": "completed", "result": {
+                    "success": True, "data": {"filename": filename, "file_path": "../../../Project/Saved/MotionSmithNexus/captures/" + filename}}}]
+                with patch("mcp_server.bridge_request", side_effect=responses):
+                    mcp.handle_tools_call(1, {"name": tool, "arguments": {}})
+                result = json.loads(output.getvalue())["result"]
+                self.assertEqual(result["isError"], filename != path.name)
+                if filename == path.name:
+                    self.assertEqual(result["content"][1]["type"], "image")
+                    self.assertEqual(base64.b64decode(result["content"][1]["data"]), png)
+
+    def test_capture_http_reader_authentication_and_path_boundary(self):
+        path, png = self.capture_fixture()
+        server = NexusServer(("127.0.0.1", 0), self.state, "c" * 43)
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        def read(reference, authenticated=True):
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+            headers = {"Content-Type": "application/json"}
+            if authenticated:
+                headers["Authorization"] = "Bearer " + server.token
+            connection.request("POST", "/v1/captures/read", json.dumps({"path": reference}), headers)
+            response = connection.getresponse()
+            result = response.status, json.loads(response.read())
+            connection.close()
+            return result
+        try:
+            self.assertEqual(read(path.name, False)[0], 401)
+            self.assertEqual(read(str(path.parent.parent / "outside.png"))[0], 400)
+            code, image = read(path.name)
+            self.assertEqual(code, 200)
+            self.assertEqual(base64.b64decode(image["data"]), png)
+        finally:
+            server.shutdown(); server.server_close(); serving.join(timeout=2)
+
     def test_file_only_task_can_undo_and_editor_session_ownership_survives_call_pruning(self):
         source = Path(self.directory.name) / "code.py"
         source.write_bytes(b"original")

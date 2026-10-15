@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 import urllib.request
 import urllib.error
 
+from captures import CAPTURE_TOOLS, tool_capture
+
 
 def find_bridge_json(state_dir: str | Path | None = None) -> Path | None:
     """Finds the bridge.json pairing file. Never logs or prints the token."""
@@ -244,11 +246,21 @@ class NexusMCPServer:
                         formatted = json.dumps(data, ensure_ascii=False, separators=(',', ':'))
                     parts.append(formatted)
                 text = "\n\n".join(parts) if parts else "Tool execution succeeded."
+                content = [{"type": "text", "text": text}]
+                if tool_name in CAPTURE_TOOLS:
+                    try:
+                        pairing = find_bridge_json(self.state_dir)
+                        image = tool_capture(pairing.parent if pairing else None, data)
+                        content.append({"type": "image", "data": image["data"], "mimeType": "image/png"})
+                    except (OSError, ValueError) as error:
+                        self.send_response({"jsonrpc": "2.0", "id": request_id, "result": {
+                            "content": [{"type": "text", "text": "Capture image rejected: " + str(error)}], "isError": True}})
+                        return
                 self.send_response({
                     "jsonrpc": "2.0",
                     "id": request_id,
                     "result": {
-                        "content": [{"type": "text", "text": text}],
+                        "content": content,
                         "isError": False
                     }
                 })

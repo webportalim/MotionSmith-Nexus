@@ -17,8 +17,10 @@
 - [ ] Automation Test framework entegrasyonu (varsa proje testleri)
 
 ## 4.3 Görsel bağlam (F07)
-- [ ] Viewport screenshot'ı bağlama ekleme (görsel destekli provider'lar için)
-- [ ] Sequencer kare görüntüsü (belirli frame)
+- [x] Viewport screenshot'ı bağlama ekleme (Codex `--image`, Claude stream-json image; panel düğmesi + küçük resim)
+- [x] Sequencer kare görüntüsü (belirli frame; MCP image bloğu)
+
+**T18 doğrulama (2026-10-15, Codex):** 89/89 bridge testi ve uyarısız UE 5.8 compile/link PASS. Canlı Editor'de iki capture aracı başarılı/geçersiz hedefle, PNG okuma sınırı ve MCP görsel bloklarıyla doğrulandı; başlangıç/resume CLI seçenekleri dahil 20/20 kontrol PASS. Yalnız `Saved/MotionSmithNexus/captures/` okunur; link/junction, dış yol, boyut/PNG hatası ve sonradan değişen görsel reddedilir. Native payload sahte CLI ile test edildi; gerçek AI çağrısı yapılmadı. **Panel görsel kabulü ve gerçek AI görüntü yorumu bekliyor.** Loglar: `Saved/T18-build.log`, `Saved/T18-live.log`.
 
 ## 4.4 Gelişmiş kurtarma (F03)
 - [ ] Editor çökmesi sonrası yarım görevlerin raporu ve devam seçeneği
