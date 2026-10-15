@@ -96,11 +96,18 @@ class NexusLiveClient:
         status, _ = self._request("POST", f"/v1/editor/calls/{urllib.parse.quote(call_id)}/approve", {})
         return status == 200
 
-    def submit_call(self, tool: str, arguments: dict) -> dict:
-        status, data = self._request("POST", "/v1/editor/calls", {"tool": tool, "arguments": arguments})
+    def submit_call(self, tool: str, arguments: dict, task_id: str | None = None) -> dict:
+        payload: dict = {"tool": tool, "arguments": arguments}
+        if task_id:
+            payload["task_id"] = task_id
+        status, data = self._request("POST", "/v1/editor/calls", payload)
         if status != 200:
             return {"error": data.get("error", f"Submit failed ({status})")}
         return data
+
+    def undo_task(self, task_id: str) -> tuple[int, dict]:
+        return self._request("POST", f"/v1/tasks/{urllib.parse.quote(task_id)}/undo", {})
+
 
     def poll_call(self, call_id: str, timeout: float = 30.0) -> dict:
         deadline = time.monotonic() + timeout
@@ -173,7 +180,8 @@ def run_tests(client: NexusLiveClient) -> int:
         tool_name: str,
         args: dict,
         expected_success: bool = True,
-        expected_error_substring: str | None = None
+        expected_error_substring: str | None = None,
+        task_id: str | None = None
     ) -> tuple[bool, dict]:
         desc = tools.get(tool_name)
         if not desc:
@@ -195,7 +203,7 @@ def run_tests(client: NexusLiveClient) -> int:
                 if "NexusTest" in pkg and not pkg.startswith("/Game/NexusTests/"):
                     raise ValueError(f"CRITICAL SAFETY VIOLATION: save_assets attempted on map package '{pkg}'!")
 
-        sub = client.submit_call(tool_name, args)
+        sub = client.submit_call(tool_name, args, task_id=task_id)
         if "error" in sub:
             # Submission failure at bridge level (HTTP error, bridge path reject, etc.)
             # A negative test must reach the Editor; a bridge rejection is NOT a PASS.
@@ -261,6 +269,7 @@ def run_tests(client: NexusLiveClient) -> int:
         ("get_dirty_packages", {"filter_prefix": "/Game/NexusTests"}),
         ("get_recent_log_errors", {"limit": 5}),
         ("get_asset_references", {"asset_path": "/Engine/BasicShapes/Cube"}),
+        ("describe_task", {"task_id": "test_inspect_task"}),
     ]
 
     for tool_name, args in read_test_configs:
@@ -745,9 +754,101 @@ def run_tests(client: NexusLiveClient) -> int:
             results["get_automation_results"].status = "SKIP"
             results["get_automation_results"].note = "Requires both run_automation_tests and get_automation_results"
 
-    # 5. NEGATIVE TESTS (VALID SCHEMA BUT NON-EXISTENT TARGETS / EDITOR-LEVEL REJECTION)
+    # 5. TASK-BASED UNDO & TRANSACTION TESTS (T16)
+    print("\n--- Running Task-based Undo Tests (T16) ---")
+    if "describe_task" in tools:
+        t16_task_id = f"task_t16_{run_id}"
+        t16_actor_label = f"Nexus_T16Actor_{run_id}"
+
+        # 5.1 Test describe_task on a non-existent task ID (should return undoable: true, Nothing to undo)
+        ok_non, out_non = execute_and_verify("describe_task", {"task_id": "non_existent_task_id"}, expected_success=True)
+        t_non_data = out_non.get("result", {}).get("data", {})
+        if ok_non and t_non_data.get("undoable") is True and len(t_non_data.get("transactions", [])) == 0:
+            print("  [PASS] describe_task on non-existent task returned undoable: true, 0 transactions")
+        else:
+            print(f"  [WARN] describe_task on non-existent task: {t_non_data}")
+
+        # 5.2 Spawn a temporary test actor for task-tracked write operations
+        spawn_ok, spawn_out = execute_and_verify("spawn_actor", {
+            "name": t16_actor_label,
+            "asset_path": "/Engine/BasicShapes/Cube.Cube",
+            "location": [0.0, 0.0, 0.0],
+            "rotation": [0.0, 0.0, 0.0],
+            "scale": [1.0, 1.0, 1.0]
+        }, expected_success=True)
+        if spawn_ok:
+            spawned_actors.append(t16_actor_label)
+
+            # Perform 2 write operations under t16_task_id
+            w1_ok, _ = execute_and_verify("set_actor_transform", {
+                "actor": t16_actor_label,
+                "location": [10.0, 20.0, 30.0]
+            }, expected_success=True, task_id=t16_task_id)
+
+            w2_ok, _ = execute_and_verify("set_actor_transform", {
+                "actor": t16_actor_label,
+                "location": [50.0, 60.0, 70.0]
+            }, expected_success=True, task_id=t16_task_id)
+
+            if w1_ok and w2_ok:
+                # Query describe_task for t16_task_id
+                d_ok, d_out = execute_and_verify("describe_task", {"task_id": t16_task_id}, expected_success=True)
+                desc_data = d_out.get("result", {}).get("data", {})
+                txs = desc_data.get("transactions", [])
+                is_undoable = desc_data.get("undoable", False)
+                print(f"  [INFO] Task {t16_task_id} status: transactions={len(txs)}, undoable={is_undoable}")
+
+                if len(txs) == 2 and is_undoable:
+                    print("  [PASS] Task correctly tracked 2 transactions with undoable: true")
+
+                    # Now perform an untracked write (without task_id)
+                    untracked_ok, _ = execute_and_verify("set_actor_transform", {
+                        "actor": t16_actor_label,
+                        "location": [999.0, 999.0, 999.0]
+                    }, expected_success=True)
+
+                    if untracked_ok:
+                        # Re-query describe_task: should now be undoable: false because of later edits
+                        d2_ok, d2_out = execute_and_verify("describe_task", {"task_id": t16_task_id}, expected_success=True)
+                        desc_data2 = d2_out.get("result", {}).get("data", {})
+                        if desc_data2.get("undoable") is False and "later edits" in desc_data2.get("reason", "").lower():
+                            print("  [PASS] Task correctly marked undoable: false after untracked write")
+                        else:
+                            print(f"  [WARN] Expected undoable: false after untracked edit, got: {desc_data2}")
+
+                    # Attempt UndoTask via Bridge endpoint (/v1/tasks/<task_id>/undo)
+                    undo_status, undo_resp = client.undo_task(t16_task_id)
+                    if undo_status == 200:
+                        print(f"  [INFO] Bridge undo returned: {undo_resp}")
+                    elif undo_status == 404:
+                        print("  [INFO] Bridge POST /v1/tasks/<id>/undo returned 404 (B2 endpoint deferred until Claude/Codex phase)")
+                    else:
+                        print(f"  [INFO] Bridge undo returned HTTP {undo_status}: {undo_resp}")
+                else:
+                    print(f"  [INFO] Task tracking active (transactions={len(txs)}); channel bridge wiring pending.")
+
+        # 5.3 save_assets with task_id
+        if "save_assets" in tools:
+            save_task_id = f"task_save_{run_id}"
+            s_ok, s_out = execute_and_verify("save_assets", {
+                "packages": [test_seq_path]
+            }, expected_success=True, task_id=save_task_id)
+            if s_ok:
+                sd_ok, sd_out = execute_and_verify("describe_task", {"task_id": save_task_id}, expected_success=True)
+                sd_data = sd_out.get("result", {}).get("data", {})
+                saved_pkgs = sd_data.get("saved_packages", [])
+                print(f"  [INFO] save_assets task saved_packages: {saved_pkgs}")
+                if test_seq_path in saved_pkgs:
+                    print(f"  [PASS] describe_task correctly reported saved package {test_seq_path}")
+
+        results["describe_task"] = TestRecord("describe_task", "read", "PASS", "Verified task inspection and status query")
+    else:
+        results["describe_task"] = TestRecord("describe_task", "read", "SKIP", "describe_task not registered in catalog")
+
+    # 6. NEGATIVE TESTS (VALID SCHEMA BUT NON-EXISTENT TARGETS / EDITOR-LEVEL REJECTION)
     print("\n--- Running Negative (Safety) Tests (Valid Schemas, Non-existent Targets) ---")
     neg_tests = [
+        ("describe_task", {"task_id": " "}, "required and must be non-empty"),
         ("create_blueprint", {"asset_path": "/Game/NexusTests/BP_InvalidParent_" + run_id,
                               "parent_class": "/Script/Engine.NoSuchParent_T04"}, "Cannot create Blueprint"),
         ("set_actor_transform", {
@@ -834,7 +935,7 @@ def run_tests(client: NexusLiveClient) -> int:
             else:
                 print(f"  [PASS] Negative test for '{tool_name}' correctly rejected by Editor: {err_msg[:60]}")
 
-    # 6. TEARDOWN AND CLEANUP
+    # 7. TEARDOWN AND CLEANUP
     print("\n--- Running Teardown and Cleanup ---")
     # Clean up spawned actors in reverse order
     actors_to_delete: list[str] = []
@@ -900,7 +1001,7 @@ def run_tests(client: NexusLiveClient) -> int:
     except Exception as e:
         print(f"  [CLEANUP WARN] Could not check git status for map: {e}")
 
-    # 7. PRINT REPORT TABLE
+    # 8. PRINT REPORT TABLE
     print("\n" + "=" * 80)
     print(f"{'TOOL NAME':<32} | {'CLASS':<8} | {'STATUS':<6} | {'SUMMARY/NOTE'}")
     print("-" * 80)

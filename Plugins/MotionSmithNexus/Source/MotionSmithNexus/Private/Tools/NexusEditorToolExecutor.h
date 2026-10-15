@@ -4,6 +4,29 @@
 #include "Tools/NexusEditorTool.h"
 #include "Async/Async.h"
 
+struct FNexusTaskTransaction
+{
+    FGuid Id;
+    FString Tool;
+    FString Title;
+};
+
+struct FNexusTaskPackageBackup
+{
+    FString PackageName;
+    FString BackupFilePath;
+    FString TargetFilePath;
+    bool bCreatedNew = false;
+};
+
+struct FNexusTaskRecord
+{
+    FString TaskId;
+    TArray<FNexusTaskTransaction> Transactions;
+    TArray<FNexusTaskPackageBackup> SavedPackageBackups;
+    bool bUndone = false;
+};
+
 DECLARE_DELEGATE_OneParam(FOnNexusToolExecutionComplete, const FNexusToolResult&);
 
 /**
@@ -43,23 +66,48 @@ public:
         const FOnNexusToolExecutionComplete& OnComplete);
 
     /**
+     * Overload accepting an optional TaskId for task-scoped transaction tracking and undo.
+     */
+    void ExecuteToolAsync(
+        const FString& ToolName,
+        const TSharedPtr<FJsonObject>& Arguments,
+        const FString& TaskId,
+        const FOnNexusToolExecutionComplete& OnComplete);
+
+    /**
      * Synchronous execution on the Game Thread. Must only be called from Game Thread.
      */
     FNexusToolResult ExecuteToolDirect(
         const FString& ToolName,
-        const TSharedPtr<FJsonObject>& Arguments);
+        const TSharedPtr<FJsonObject>& Arguments,
+        const FString& TaskId = FString());
 
     /** Runs a tool's side-effect-free Preview() on the Game Thread (see INexusEditorTool::Preview). */
     FNexusToolResult PreviewToolDirect(
         const FString& ToolName,
         const TSharedPtr<FJsonObject>& Arguments);
 
+    /**
+     * Queries recorded transactions and undoability status for a task (T16). Game thread.
+     * Returns JSON: { task_id, transactions: [{id, title, tool}], undoable: bool, reason: string, saved_packages: [...], undone: bool }
+     */
+    TSharedRef<FJsonObject> DescribeTask(const FString& TaskId) const;
+
+    /**
+     * Reverts all Editor transactions and restores saved packages associated with a task (T16). Game thread.
+     */
+    FNexusToolResult UndoTask(const FString& TaskId);
+
     /** Generates a JSON array containing descriptors (name, description, class, schema) of all tools */
     TSharedRef<FJsonObject> GetCatalogJson() const;
 
 private:
     void RegisterDefaultTools();
+    void BackupPackagesForTask(const FString& TaskId, const TSharedPtr<FJsonObject>& Arguments);
 
     TMap<FString, TSharedRef<INexusEditorTool>> RegisteredTools;
     mutable FCriticalSection ToolsLock;
+
+    mutable FCriticalSection TasksLock;
+    TMap<FString, FNexusTaskRecord> TaskRecords;
 };
