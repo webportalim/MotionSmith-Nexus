@@ -118,7 +118,7 @@ Bir yanıttan "şu agent'a devret": özet + dosya listesi + bulgular yeni görev
 
 ## Phase 4 — Advanced (`docs/phases/phase-4-advanced.md`)
 
-### T16 🔨 Görev bazlı geri alma — **tasarım ✅ (Claude, 2026-10-14): [T16-design.md](T16-design.md)** (Gemini: Editor tarafı A1–A5 · Codex: bridge/panel B1–B5)
+### T16 🔨 Görev bazlı geri alma — [T16-design.md](T16-design.md): A (Gemini) ✅ `874176d` (lider UndoTask çok adım düzeltmesi dahil); B Python ✅; **B C++ (B1 son madde, B2, B4) Codex'te**
 Görev başında checkpoint (git varsa commit/stash; yoksa değişen dosyaların kopyası); Editor tarafında görevin transaction'larını gruplayıp tek "görevi geri al". Değişen dosyalar listesi, commit mesajı önerisi.
 
 ### T17 ✅ PIE otomasyonu (G) — fix-1/fix-2 uygulandı ve lider incelemesi OK (2026-10-15): ticker tabanlı runner, zaman aşımı = aborted; uyarısız derlendi. Canlı Editor testi bir sonraki toparlamada. — lider incelemesi (2026-10-14): `start_pie`/`stop_pie` OK; **`run_automation_tests` düzeltme gerekiyor:**
@@ -130,7 +130,7 @@ Görev başında checkpoint (git varsa commit/stash; yoksa değişen dosyaların
 ### T18 ⬜ Görsel bağlam (G + C)
 `capture_viewport` (PNG, Saved altına), Sequencer belirli frame görüntüsü; görsel destekleyen provider'a ek olarak gönderme (C).
 
-### T19 ⬜ Çökme sonrası kurtarma (C)
+### T19 ✅ Çökme sonrası kurtarma (C) — lider incelemesi OK (2026-10-15, `11dbc8c`): yeniden çalıştırma yalnız kullanıcı + Editor kimliği, write'lar yeniden onaydan geçer, otomatik yeniden çalıştırma yok. Görsel kabul kullanıcıda.
 Editor açılışında yarım görev/onay raporu ve devam seçeneği.
 
 ---
