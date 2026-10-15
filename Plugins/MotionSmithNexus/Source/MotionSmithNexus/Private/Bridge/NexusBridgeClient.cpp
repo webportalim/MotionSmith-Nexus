@@ -122,7 +122,8 @@ void FNexusBridgeClient::Request(const FString& Verb, const FString& Route, cons
     }
     const bool bEditorOnly = Verb == TEXT("POST") && (Route == TEXT("/v1/shutdown") ||
         Route == TEXT("/v1/editor/catalog") || Route == TEXT("/v1/editor/poll") || Route == TEXT("/v1/editor/reply") ||
-        (Route.StartsWith(TEXT("/v1/editor/calls/")) && (Route.EndsWith(TEXT("/approve")) || Route.EndsWith(TEXT("/reject")))));
+        (Route.StartsWith(TEXT("/v1/editor/calls/")) && (Route.EndsWith(TEXT("/approve")) || Route.EndsWith(TEXT("/reject")))) ||
+        (Route.StartsWith(TEXT("/v1/recovery/")) && (Route.EndsWith(TEXT("/rerun")) || Route.EndsWith(TEXT("/dismiss")))));
     if (bEditorOnly && EditorToken.IsEmpty())
     {
         Callback.ExecuteIfBound(false, nullptr, TEXT("Editor authorization unavailable. Restart the bridge from this Editor."));

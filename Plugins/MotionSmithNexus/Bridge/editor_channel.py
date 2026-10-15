@@ -1,33 +1,82 @@
 """Token-protected Editor queue with explicit write approval and separate previews."""
 import copy
 import json
+import os
+from pathlib import Path
 import threading
 import time
 import uuid
 
 
 class EditorToolQueue:
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, directory=None):
         self.lock = threading.RLock()
         self.clock = clock
         self.editor = None
         self.calls = {}
+        self.journal = Path(directory) / "editor-calls.json" if directory is not None else None
+        if self.journal and self.journal.exists():
+            self.calls = json.loads(self.journal.read_text(encoding="utf-8"))
+            self.interrupt()
+
+    def _persist(self):
+        if self.journal:
+            temporary = self.journal.with_suffix(".json.tmp")
+            temporary.write_text(json.dumps(self.calls, ensure_ascii=False), encoding="utf-8")
+            os.replace(temporary, self.journal)
+
+    @staticmethod
+    def _interrupted(call):
+        call["interrupted_status"] = call["status"]
+        call["recovery_pending"] = True
+        call["status"] = "failed"
+        call["result"] = {"success": False, "error": "Editor session ended before this call completed; outcome unknown. Check the scene before rerunning.", "data": {}}
+
+    def interrupt(self):
+        with self.lock:
+            for call in self.calls.values():
+                if call["status"] in {"queued", "running", "waiting_approval"}:
+                    self._interrupted(call)
+            self._persist()
+
+    def recoveries(self):
+        with self.lock:
+            return [copy.deepcopy(call) for call in self.calls.values() if call.get("recovery_pending")]
+
+    def resolve_recovery(self, identifier, rerun=False):
+        with self.lock:
+            old = self.calls[identifier]
+            if not old.get("recovery_pending"):
+                raise ValueError("Recovery item has already been handled")
+            result = self.submit(old["tool"], old["arguments"]) if rerun else {"dismissed": True}
+            old["recovery_pending"] = False
+            self._persist()
+            return result
 
     def expire(self):
         with self.lock:
+            changed = False
             now = self.clock()
             online = self.editor and now - self.editor["seen"] < 30
             for call in self.calls.values():
                 if call["status"] in {"queued", "running"} and (not online or now >= call["deadline"]):
+                    if not online:
+                        self._interrupted(call)
                     call["status"] = "failed"
                     call["result"] = {"success": False, "error": "Editor disconnected or tool call timed out", "data": {}}
+                    changed = True
                 elif call["status"] == "waiting_approval":
                     if now >= call["deadline"]:
                         call["status"] = "failed"
                         call["result"] = {"success": False, "error": "Tool call approval timed out", "data": {}}
+                        changed = True
                     elif not online:
+                        self._interrupted(call)
                         call["status"] = "failed"
                         call["result"] = {"success": False, "error": "Editor disconnected while waiting for approval", "data": {}}
+                        changed = True
+            if changed:
+                self._persist()
 
     def register(self, identifier, catalog, allowed_paths=None):
         if not isinstance(identifier, str) or not identifier or len(identifier) > 128:
@@ -89,7 +138,7 @@ class EditorToolQueue:
             for key in list(self.calls):
                 if len(self.calls) < 200:
                     break
-                if self.calls[key]["status"] in {"completed", "failed"}:
+                if self.calls[key]["status"] in {"completed", "failed"} and not self.calls[key].get("recovery_pending"):
                     del self.calls[key]
             identifier = str(uuid.uuid4())
             is_write = descriptor["class"] == "write"
@@ -98,6 +147,7 @@ class EditorToolQueue:
             self.calls[identifier] = {
                 "id": identifier,
                 "tool": tool,
+                "class": descriptor["class"],
                 "task_id": task_id,
                 "arguments": copy.deepcopy(arguments),
                 "editor_id": self.editor["id"],
@@ -110,6 +160,7 @@ class EditorToolQueue:
                 "preview_status": "queued" if is_write and descriptor.get("supports_preview") else "unsupported",
                 "preview_lease": str(uuid.uuid4()),
             }
+            self._persist()
             return {"id": identifier, "status": status}
 
     def list_approvals(self):
@@ -141,6 +192,7 @@ class EditorToolQueue:
             call["status"] = "queued"
             call["approved"] = True
             call["deadline"] = self.clock() + 60
+            self._persist()
             return {"id": identifier, "status": "queued"}
 
     def reject(self, identifier, reason=None):
@@ -154,6 +206,7 @@ class EditorToolQueue:
             err_msg = reason.strip() if (isinstance(reason, str) and reason.strip()) else "Tool call rejected by user"
             call["status"] = "failed"
             call["result"] = {"success": False, "error": err_msg, "data": {}}
+            self._persist()
             return {"id": identifier, "status": "failed"}
 
     def poll(self, identifier):
@@ -165,6 +218,7 @@ class EditorToolQueue:
             for call in self.calls.values():
                 if call["editor_id"] == identifier and call["status"] == "waiting_approval" and call["preview_status"] in {"queued", "running"}:
                     call["preview_status"] = "running"
+                    self._persist()
                     return {"call": {"id": call["id"], "tool": call["tool"], "task_id": call["task_id"], "arguments": copy.deepcopy(call["arguments"]), "lease": call["preview_lease"], "kind": "preview"}}
             for status in ("running", "queued"):
                 for call in self.calls.values():
@@ -173,11 +227,13 @@ class EditorToolQueue:
                         if not descriptor or descriptor["class"] not in {"read", "write"}:
                             call["status"] = "failed"
                             call["result"] = {"success": False, "error": "Tool is no longer registered or disabled", "data": {}}
+                            self._persist()
                             continue
                         if descriptor["class"] == "write" and status == "running":
                             # A write already handed to the Editor may have been applied; never replay it.
                             call["status"] = "failed"
                             call["result"] = {"success": False, "error": "Editor restarted during a write; outcome unknown. Verify the Editor state before retrying.", "data": {}}
+                            self._persist()
                             continue
                         if descriptor["class"] == "write":
                             try:
@@ -185,12 +241,15 @@ class EditorToolQueue:
                             except ValueError as error:
                                 call["status"] = "failed"
                                 call["result"] = {"success": False, "error": str(error), "data": {}}
+                                self._persist()
                                 continue
                         if descriptor["class"] == "write" and not call.get("approved"):
                             call["status"] = "failed"
                             call["result"] = {"success": False, "error": "Write tool requires user approval", "data": {}}
+                            self._persist()
                             continue
                         call["status"] = "running"
+                        self._persist()
                         return {"call": {k: copy.deepcopy(call[k]) for k in ("id", "tool", "task_id", "arguments", "lease")}}
             return {"call": None}
 
@@ -209,6 +268,7 @@ class EditorToolQueue:
                     call["preview_status"] = "completed"
                 else:
                     raise ValueError("Preview was not claimed")
+                self._persist()
                 return {"accepted": True}
             if call["editor_id"] != editor_id or call["lease"] != lease:
                 raise ValueError("Tool call owner or lease mismatch")
@@ -220,6 +280,7 @@ class EditorToolQueue:
                 raise ValueError("Tool call was not claimed")
             call["result"] = copy.deepcopy(result)
             call["status"] = "completed" if result["success"] else "failed"
+            self._persist()
             return {"accepted": True}
 
     def _check_paths(self, tool, arguments):

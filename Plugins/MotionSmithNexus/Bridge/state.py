@@ -65,7 +65,7 @@ class NexusState:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.log_error = ""
-        self.editor_channel = EditorToolQueue()
+        self.editor_channel = EditorToolQueue(directory=self.directory)
         self.editor_was_connected = False
         self.runner = runner
         self.pool = ThreadPoolExecutor(max_workers=max(1, min(8, config.get("max_workers", 4))))
@@ -118,6 +118,8 @@ class NexusState:
                 record["provider_options"].setdefault(job["provider"], {"model": job.get("model", ""), "effort": job.get("effort", "")})
         for job in self.jobs.values():
             if job["status"] not in TERMINAL:
+                job["interrupted_status"] = job["status"]
+                job["recovery_pending"] = True
                 job["status"] = "failed"
                 self._event(job, "error", "Bridge restarted before completion")
         self._persist()
@@ -169,7 +171,7 @@ class NexusState:
     def _persist(self):
         write_json(self.directory / "sessions.json", self.sessions)
         # Bound completed history while retaining active jobs.
-        completed = [j for j in self.jobs.values() if j["status"] in TERMINAL]
+        completed = [j for j in self.jobs.values() if j["status"] in TERMINAL and not j.get("recovery_pending")]
         for job in sorted(completed, key=lambda j: j["created"])[:-200]:
             del self.jobs[job["id"]]
         write_json(self.directory / "jobs.json", self.jobs)
@@ -181,6 +183,36 @@ class NexusState:
             self.conversations[identifier] = {"id": identifier, "title": " ".join(prompt.split())[:80] or "New conversation",
                 "created": now, "updated": now, "workspace": workspace, "providers": [], "provider_options": {}, "transcript": ""}
         return self.conversations[identifier]
+
+    def list_recovery(self):
+        with self.lock:
+            items = [{"id": "job:" + job["id"], "kind": "job", "title": job["provider"] + ": " + job["prompt"][:160],
+                "writing": job["mode"] == "workspace-write", "reason": "Previous session ended before this job completed. Its result may be incomplete."}
+                for job in self.jobs.values() if job.get("recovery_pending")]
+            items += [{"id": "call:" + call["id"], "kind": "approval" if call.get("interrupted_status") == "waiting_approval" else "call",
+                "title": call["tool"], "writing": call.get("class") == "write", "reason": call["result"]["error"]}
+                for call in self.editor_channel.recoveries()]
+            return {"items": items}
+
+    def resolve_recovery(self, identifier, rerun=False):
+        with self.lock:
+            if identifier.startswith("call:"):
+                return self.editor_channel.resolve_recovery(identifier[5:], rerun)
+            if not identifier.startswith("job:"):
+                raise ValueError("Invalid recovery ID")
+            old = self.jobs[identifier[4:]]
+            if not old.get("recovery_pending"):
+                raise ValueError("Recovery item has already been handled")
+            result = {"dismissed": True}
+            if rerun:
+                request = {"providers": [old["provider"]], "conversation_id": str(uuid.uuid4()),
+                    "workspace": old["workspace"], "prompt": old["prompt"], "mode": old["mode"], "context": old.get("context", {}),
+                    "provider_options": {old["provider"]: {"model": old.get("model", ""), "effort": old.get("effort", "")}}}
+                result = {"jobs": self.submit(request), "conversation_id": request["conversation_id"],
+                          "title": " ".join(old["prompt"].split())[:80], "workspace": old["workspace"]}
+            old["recovery_pending"] = False
+            self._persist()
+            return result
 
     def list_conversations(self):
         with self.lock:
@@ -212,7 +244,7 @@ class NexusState:
             if any(j["conversation_id"] == identifier and j["status"] not in TERMINAL for j in self.jobs.values()):
                 raise ValueError("Stop the conversation's active jobs before deleting it")
             del self.conversations[identifier]
-            self.jobs = {k: j for k, j in self.jobs.items() if j["conversation_id"] != identifier}
+            self.jobs = {k: j for k, j in self.jobs.items() if j["conversation_id"] != identifier or j.get("recovery_pending")}
             self.sessions = {k: v for k, v in self.sessions.items() if json.loads(k)[0] != identifier}
             self._persist()
             return {"deleted": identifier}
@@ -220,7 +252,7 @@ class NexusState:
     def clear_all_conversations(self):
         with self.lock:
             self.conversations.clear()
-            self.jobs = {k: j for k, j in self.jobs.items() if j["status"] not in TERMINAL}
+            self.jobs = {k: j for k, j in self.jobs.items() if j["status"] not in TERMINAL or j.get("recovery_pending")}
             self.sessions.clear()
             self._persist()
             return {"cleared": True}
@@ -509,6 +541,12 @@ class NexusState:
 
     def close(self):
         with self.lock:
-            for identifier in list(self.jobs):
-                self.cancel(identifier)
+            for job in self.jobs.values():
+                if job["status"] not in TERMINAL:
+                    job["interrupted_status"] = job["status"]
+                    job["recovery_pending"] = True
+                    job["status"] = "failed"
+                    self._event(job, "error", "Bridge stopped before completion")
+            self._persist()
+            self.editor_channel.interrupt()
         self.pool.shutdown(wait=True, cancel_futures=True)

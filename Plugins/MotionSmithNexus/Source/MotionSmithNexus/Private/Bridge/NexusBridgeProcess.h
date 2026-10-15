@@ -24,7 +24,6 @@ private:
     void Launch();
     void CloseChild();
     void DeleteStaleBridgeJson();
-    static void DeleteStaleConversations();
     void LoadStderrLog(FString& OutError);
     TSharedPtr<FNexusBridgeClient> Bridge;
     FProcHandle Child;

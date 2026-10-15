@@ -63,6 +63,12 @@ struct FNexusPendingApproval
     TArray<TSharedPtr<FJsonValue>> Changes;
 };
 
+struct FNexusRecoveryItem
+{
+    FString Id, Title, Reason;
+    bool bWriting = false;
+};
+
 class SNexusPanel : public SCompoundWidget
 {
 public:
@@ -85,6 +91,9 @@ private:
     void RebuildConnections();
     void RebuildApprovals();
     void PollApprovals();
+    void PollRecovery();
+    void RebuildRecovery();
+    FReply HandleRecovery(const FString& Id, bool bRerun, bool bWriting);
     void ApproveCall(const FString& Id);
     void RejectCall(const FString& Id);
     void MarkDisconnected(const FString& Error);
@@ -124,6 +133,11 @@ private:
     TSharedPtr<SVerticalBox> ModelControls;
     TSharedPtr<SVerticalBox> ConnectionList;
     TSharedPtr<SVerticalBox> ApprovalContainer;
+    TSharedPtr<SVerticalBox> RecoveryContainer;
+    TArray<FNexusRecoveryItem> RecoveryItems;
+    FString RecoverySignature;
+    double NextRecoveryPoll = 0;
+    bool bRecoveryBusy = false, bRecoveryActionBusy = false;
     TArray<FNexusPendingApproval> PendingApprovals;
     bool bApprovalsBusy = false;
     TArray<TSharedPtr<FNexusConversation>> History;

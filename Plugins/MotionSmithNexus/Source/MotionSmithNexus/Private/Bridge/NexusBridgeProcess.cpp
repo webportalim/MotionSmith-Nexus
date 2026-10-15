@@ -35,7 +35,6 @@ FString FNexusBridgeProcess::GetEditorToken(bool bManual) const
 void FNexusBridgeProcess::Start()
 {
     if (!bStopped) return;
-    DeleteStaleConversations();
     NexusProcess = AsShared();
     bStopped = false;
     bFailed = false;
@@ -51,40 +50,6 @@ void FNexusBridgeProcess::DeleteStaleBridgeJson()
     if (IFileManager::Get().FileExists(*Path))
     {
         IFileManager::Get().Delete(*Path, false, true);
-    }
-}
-
-void FNexusBridgeProcess::DeleteStaleConversations()
-{
-    const FString Dir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("MotionSmithNexus"));
-    const FString ConvoPath = FPaths::Combine(Dir, TEXT("conversations.json"));
-    if (IFileManager::Get().FileExists(*ConvoPath))
-    {
-        IFileManager::Get().Delete(*ConvoPath, false, true);
-    }
-    const FString JobsPath = FPaths::Combine(Dir, TEXT("jobs.json"));
-    if (IFileManager::Get().FileExists(*JobsPath))
-    {
-        IFileManager::Get().Delete(*JobsPath, false, true);
-    }
-    const FString PanelPath = FPaths::Combine(Dir, TEXT("panel.json"));
-    FString PanelContent;
-    TSharedPtr<FJsonObject> PanelJson;
-    if (FFileHelper::LoadFileToString(PanelContent, *PanelPath) &&
-        FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(PanelContent), PanelJson) && PanelJson.IsValid())
-    {
-        bool bDirty = false;
-        if (PanelJson->HasField(TEXT("conversation_id"))) { PanelJson->RemoveField(TEXT("conversation_id")); bDirty = true; }
-        if (PanelJson->HasField(TEXT("transcript"))) { PanelJson->RemoveField(TEXT("transcript")); bDirty = true; }
-        if (PanelJson->HasField(TEXT("title"))) { PanelJson->RemoveField(TEXT("title")); bDirty = true; }
-        if (PanelJson->HasField(TEXT("jobs"))) { PanelJson->RemoveField(TEXT("jobs")); bDirty = true; }
-        if (bDirty)
-        {
-            FString OutStr;
-            TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&OutStr);
-            FJsonSerializer::Serialize(PanelJson.ToSharedRef(), Writer);
-            FFileHelper::SaveStringToFile(OutStr, *PanelPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
-        }
     }
 }
 
@@ -132,7 +97,6 @@ void FNexusBridgeProcess::Stop()
     if (Bridge) Bridge->Shutdown();
     CloseChild();
     DeleteStaleBridgeJson();
-    DeleteStaleConversations();
     NexusProcess.Reset();
 }
 
@@ -147,7 +111,6 @@ void FNexusBridgeProcess::Restart()
     bBusy = false;
     CloseChild();
     DeleteStaleBridgeJson();
-    DeleteStaleConversations();
     bFailed = false;
     bReplacing = false;
     Attempts = 0;

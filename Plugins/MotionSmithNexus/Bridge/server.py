@@ -126,7 +126,8 @@ class NexusHandler(BaseHTTPRequestHandler):
         editor_only = self.command == "POST" and (path in {
             "/v1/shutdown", "/v1/editor/catalog", "/v1/editor/poll", "/v1/editor/reply",
         } or (path.startswith("/v1/editor/calls/") and path.endswith(("/approve", "/reject"))) or
-            (path.startswith("/v1/tasks/") and path.endswith("/undo")))
+            (path.startswith("/v1/tasks/") and path.endswith("/undo")) or
+            (path.startswith("/v1/recovery/") and path.endswith(("/rerun", "/dismiss"))))
         if editor_only and not is_editor:
             self._send(403, {"error": "Editor authorization required"})
             return False
@@ -145,6 +146,8 @@ class NexusHandler(BaseHTTPRequestHandler):
                 result = {"conversations": self.server.state.list_conversations()}
             elif parts.path == "/v1/logs":
                 result = self.server.state.log_tail(int(parse_qs(parts.query).get("limit", ["50"])[0]))
+            elif parts.path == "/v1/recovery":
+                result = self.server.state.list_recovery()
             elif parts.path == "/v1/editor/catalog":
                 result = self.server.state.editor_channel.catalog()
             elif parts.path == "/v1/editor/approvals":
@@ -188,6 +191,8 @@ class NexusHandler(BaseHTTPRequestHandler):
                 return
             if path == "/v1/jobs":
                 result = {"jobs": state.submit(body)}
+            elif path.startswith("/v1/recovery/") and path.endswith(("/rerun", "/dismiss")):
+                result = state.resolve_recovery(unquote(path.split("/")[3]), rerun=path.endswith("/rerun"))
             elif path == "/v1/editor/catalog":
                 result = state.editor_channel.register(body.get("editor_id"), body.get("catalog"), body.get("allowed_paths"))
                 state.log_editor_connected(body.get("editor_id"))

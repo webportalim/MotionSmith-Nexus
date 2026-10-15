@@ -287,6 +287,10 @@ void SNexusPanel::Construct(const FArguments&)
                         .ColorAndOpacity_Lambda([this]() { return bBridgeOnline ? Green : Muted; }) ] ]
             ]
             + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8)
+            [ SNew(SBox).MaxDesiredHeight(240)
+                .Visibility_Lambda([this]() { return RecoveryItems.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible; })
+                [ SNew(SScrollBox) + SScrollBox::Slot()[ SAssignNew(RecoveryContainer, SVerticalBox) ] ] ]
+            + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8)
             [
                 SNew(SWrapBox).UseAllottedSize(true)
                 + SWrapBox::Slot().Padding(0, 0, 6, 6)
@@ -575,7 +579,6 @@ void SNexusPanel::Shutdown()
     bShutdown = true;
     if (Bridge)
     {
-        Bridge->Post(TEXT("/v1/conversations/clear_all"), MakeShared<FJsonObject>(), FNexusResponse());
         Bridge->Shutdown();
     }
     TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
@@ -814,6 +817,7 @@ EActiveTimerReturnType SNexusPanel::Poll(double, float)
         else if (!bBridgeOnline && !bRefreshing) Refresh();
     }
     PollApprovals();
+    PollRecovery();
     TArray<FString> Ids;
     Turns.GetKeys(Ids);
     for (const FString& Id : Ids)
@@ -826,6 +830,104 @@ EActiveTimerReturnType SNexusPanel::Poll(double, float)
             { OnPolled(Id, bOk, Data, Error); }));
     }
     return EActiveTimerReturnType::Continue;
+}
+
+void SNexusPanel::PollRecovery()
+{
+    if (bShutdown || bRecoveryBusy || bRecoveryActionBusy || !bBridgeOnline || FPlatformTime::Seconds() < NextRecoveryPoll) return;
+    bRecoveryBusy = true;
+    NextRecoveryPoll = FPlatformTime::Seconds() + 2;
+    Bridge->Get(TEXT("/v1/recovery"), FNexusResponse::CreateSPLambda(this,
+        [this](bool bOk, const TSharedPtr<FJsonObject>& Data, const FString&)
+        {
+            bRecoveryBusy = false;
+            if (bShutdown || !bOk || !Data) return;
+            FString Signature;
+            FJsonSerializer::Serialize(Data.ToSharedRef(), TJsonWriterFactory<>::Create(&Signature));
+            if (Signature == RecoverySignature) return;
+            const TArray<TSharedPtr<FJsonValue>>* Items;
+            if (!Data->TryGetArrayField(TEXT("items"), Items)) return;
+            RecoverySignature = Signature;
+            RecoveryItems.Empty();
+            for (const auto& Value : *Items)
+            {
+                const auto Item = Value->AsObject();
+                if (!Item) continue;
+                FNexusRecoveryItem Entry;
+                Item->TryGetStringField(TEXT("id"), Entry.Id);
+                Item->TryGetStringField(TEXT("title"), Entry.Title);
+                Item->TryGetStringField(TEXT("reason"), Entry.Reason);
+                Item->TryGetBoolField(TEXT("writing"), Entry.bWriting);
+                if (!Entry.Id.IsEmpty()) RecoveryItems.Add(Entry);
+            }
+            RebuildRecovery();
+        }));
+}
+
+void SNexusPanel::RebuildRecovery()
+{
+    using namespace NexusVisual;
+    if (!RecoveryContainer) return;
+    RecoveryContainer->ClearChildren();
+    RecoveryContainer->AddSlot().AutoHeight().Padding(10, 8)
+    [ SNew(STextBlock).Text(FText::FromString(TEXT("Önceki oturumdan yarım kalan işlemler var. Hiçbiri otomatik yeniden çalıştırılmadı.")))
+        .Font(Font(10, true)).ColorAndOpacity(Gold).AutoWrapText(true) ];
+    for (const auto& Item : RecoveryItems)
+    {
+        RecoveryContainer->AddSlot().AutoHeight().Padding(10, 0, 10, 8)
+        [ SNew(SBorder).BorderImage(&SelectedBrush).Padding(8)
+            [ SNew(SVerticalBox)
+                + SVerticalBox::Slot().AutoHeight()
+                [ SNew(STextBlock).Text(FText::FromString(Item.Title)).Font(Font(9, true)).ColorAndOpacity(Text).AutoWrapText(true) ]
+                + SVerticalBox::Slot().AutoHeight().Padding(0, 4)
+                [ SNew(STextBlock).Text(FText::FromString(Item.Reason + (Item.bWriting ? TEXT(" Yazma kısmen uygulanmış olabilir; önce sahneyi/dosyaları kontrol edin.") : TEXT(""))))
+                    .Font(Font(9)).ColorAndOpacity(Muted).AutoWrapText(true) ]
+                + SVerticalBox::Slot().AutoHeight()
+                [ SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().AutoWidth()
+                    [ SNew(SButton).ButtonStyle(&QuietButtonStyle).Text(FText::FromString(TEXT("Yeniden çalıştır")))
+                        .IsEnabled_Lambda([this]() { return bBridgeOnline && !bRecoveryActionBusy && !bSubmitting && Turns.IsEmpty() && !bHistoryBusy; })
+                        .OnClicked_Lambda([this, Item]() { return HandleRecovery(Item.Id, true, Item.bWriting); }) ]
+                    + SHorizontalBox::Slot().AutoWidth().Padding(6, 0)
+                    [ SNew(SButton).ButtonStyle(&QuietButtonStyle).Text(FText::FromString(TEXT("Kapat")))
+                        .IsEnabled_Lambda([this]() { return bBridgeOnline && !bRecoveryActionBusy; })
+                        .OnClicked_Lambda([this, Item]() { return HandleRecovery(Item.Id, false, Item.bWriting); }) ] ] ] ];
+    }
+}
+
+FReply SNexusPanel::HandleRecovery(const FString& Id, bool bRerun, bool bWriting)
+{
+    if (bRecoveryActionBusy || (bRerun && (bSubmitting || !Turns.IsEmpty() || bHistoryBusy))) return FReply::Handled();
+    if (bRerun && bWriting && FMessageDialog::Open(EAppMsgType::YesNo, FText::FromString(
+        TEXT("Önceki yazma kısmen uygulanmış olabilir. Sahneyi ve dosyaları kontrol ettiniz mi? İşlem yeniden çalıştırılsın mı?"))) != EAppReturnType::Yes)
+        return FReply::Handled();
+    bRecoveryActionBusy = true;
+    Bridge->Post(TEXT("/v1/recovery/") + FGenericPlatformHttp::UrlEncode(Id) + (bRerun ? TEXT("/rerun") : TEXT("/dismiss")), MakeShared<FJsonObject>(),
+        FNexusResponse::CreateSPLambda(this, [this, bWriting](bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error)
+        {
+            bRecoveryActionBusy = false;
+            if (bShutdown) return;
+            if (!bOk) { Status = Error; return; }
+            FString NewId;
+            if (Data && Data->TryGetStringField(TEXT("conversation_id"), NewId))
+            {
+                SaveConversation();
+                Conversation = NewId;
+                Data->TryGetStringField(TEXT("title"), ConversationTitle);
+                Data->TryGetStringField(TEXT("workspace"), Workspace);
+                if (TitleBox) TitleBox->SetText(FText::FromString(ConversationTitle));
+                if (WorkspaceBox) WorkspaceBox->SetText(FText::FromString(Workspace));
+                ContextAttachments.Empty(); RebuildContextChips(); InvalidateContextPreview();
+                Log.Empty();
+                bSubmittingWrites = bWriting;
+                Append(TEXT("İşlem kullanıcı isteğiyle yeni oturumda yeniden başlatıldı."));
+                OnSubmitted(true, Data, FString());
+                LoadHistory();
+            }
+            RecoverySignature.Empty(); NextRecoveryPoll = 0;
+            PollRecovery(); PollApprovals();
+        }));
+    return FReply::Handled();
 }
 
 void SNexusPanel::PollApprovals()

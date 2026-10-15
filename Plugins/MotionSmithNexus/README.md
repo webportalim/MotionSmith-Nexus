@@ -62,7 +62,7 @@ Load `BrowserExtension` as an unpacked extension from Chrome/Edge's extension de
 3. **Copy prompt**, paste it into the site's composer, and send using the site's normal controls.
 4. Select the finished answer on the page; click **Send selected answer to Unreal** in the extension.
 
-ChatGPT, Claude and Gemini domains have dedicated provider IDs. Other HTTPS sites use `browser.custom`. Only explicitly selected text is returned. This first browser adapter is user-assisted; it does not automate login, scrape whole transcripts, click the site's Send button or depend on site DOM selectors. Pairing lasts until the bridge restarts. Refresh provider availability after pairing.
+ChatGPT, Claude and Gemini domains have dedicated provider IDs. Other HTTPS sites use `browser.custom`. Only explicitly selected text is returned. This first browser adapter is user-assisted; it does not automate login, scrape whole transcripts, click the site's Send button or depend on site DOM selectors. Pairing, connections and pending relay jobs are stored only in `chrome.storage.session`; browser restart or extension reload/update clears them. Older local-storage credentials are removed rather than imported. Re-pair after these events or a bridge restart. Refresh provider availability after pairing.
 
 ## External agent connector contract
 
@@ -92,6 +92,8 @@ The bridge binds only to loopback, validates Host and Origin, requires a random 
 Authentication version 2 separates client and Editor credentials. `Saved/MotionSmithNexus/bridge.json` and browser pairing contain only the client token. MCP/relay clients can submit calls and read results; approval/rejection, Editor registration/poll/reply, and bridge shutdown require the Editor token. Editor-launched bridges receive that token through a temporary `NEXUS_EDITOR_TOKEN` environment variable, keep it in memory, and strip it from CLI child environments. Pairing metadata is signed with HMAC-SHA256; the Editor verifies it before sending its credential, so editing the workspace pairing URL cannot redirect that credential. Manual launches (`Bridge/RunBridge.ps1` or `LaunchTest.ps1 -NoEditor`) keep the Editor token outside the workspace at `%LOCALAPPDATA%/MotionSmithNexus/<project-hash>/editor.token`; do not distribute that file. Existing bridges must be restarted after this upgrade. Scripts using the client token to approve writes now receive HTTP 403 and must use explicit Editor authorization in a trusted test harness.
 
 ## Current boundaries and validation
+
+The panel reports interrupted jobs and Editor calls from the previous session in a recovery banner. **Yeniden çalıştır** starts a fresh job/session or a new tool call; **Kapat** dismisses that item without changing the scene or files. Interrupted writes are never replayed automatically. Check their possibly partial effects before explicitly rerunning; new write tool calls still require normal panel approval.
 
 Drag Content Browser assets or World Outliner actors onto the Nexus panel to attach references to the next requests. Click a chip to remove it; starting or opening another conversation clears attachments. Attachments are included even when Scene context is unchecked. Preview context shows the exact captured data for the next send.
 

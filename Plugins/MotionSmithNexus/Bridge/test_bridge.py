@@ -3,6 +3,7 @@ import http.client
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 import sys
@@ -33,6 +34,106 @@ CONFIG = {
 
 
 class BridgeTests(unittest.TestCase):
+    def test_interrupted_write_job_is_reported_not_started_and_reruns_in_fresh_session(self):
+        identifier = self.state.submit(self.request(["browser.custom"], conversation="old-session"))[0]["id"]
+        record = dict(self.state.jobs[identifier])
+        record.update(provider="codex", mode="workspace-write", status="running",
+                      session_key=self.state._session_key("old-session", self.directory.name, "codex"))
+        self.state.close()
+        (Path(self.directory.name) / "jobs.json").write_text(json.dumps({identifier: record}), encoding="utf-8")
+        executed = []
+        def runner(provider, job, session, emit, cancelled):
+            executed.append((job["id"], job["conversation_id"], session))
+            return "fresh-session"
+        self.state = NexusState(CONFIG, self.directory.name, runner=runner)
+        self.assertEqual(executed, [])
+        self.assertEqual(self.state.get_job(identifier)["status"], "failed")
+        item = self.state.list_recovery()["items"][0]
+        self.assertTrue(item["writing"])
+        self.assertEqual(item["id"], "job:" + identifier)
+        self.state.clear_all_conversations()
+        self.assertEqual(self.state.list_recovery()["items"][0]["id"], item["id"])
+        result = self.state.resolve_recovery(item["id"], rerun=True)
+        new_id = result["jobs"][0]["id"]
+        self.assertEqual(self.wait_terminal(new_id)["status"], "completed")
+        self.assertNotEqual(new_id, identifier)
+        self.assertNotEqual(result["conversation_id"], "old-session")
+        self.assertEqual(executed, [(new_id, result["conversation_id"], "")])
+        self.assertEqual(self.state.list_recovery()["items"], [])
+        with self.assertRaises(ValueError):
+            self.state.resolve_recovery(item["id"], rerun=True)
+
+    def test_recovery_dismissal_persists_across_restarts_without_running_job(self):
+        identifier = self.state.submit(self.request(["browser.custom"]))[0]["id"]
+        self.state.close()
+        self.state = NexusState(CONFIG, self.directory.name, runner=lambda *args: self.fail("Unexpected execution"))
+        self.assertEqual(len(self.state.list_recovery()["items"]), 1)
+        self.state.resolve_recovery("job:" + identifier)
+        self.state.close()
+        self.state = NexusState(CONFIG, self.directory.name, runner=lambda *args: self.fail("Unexpected execution"))
+        self.assertEqual(self.state.list_recovery()["items"], [])
+        self.assertEqual(self.state.get_job(identifier)["status"], "failed")
+
+    def test_waiting_and_claimed_writes_survive_restart_without_automatic_delivery(self):
+        catalog = {"tools": [{"name": "write", "class": "write", "description": "write", "input_schema": {}}]}
+        queue = self.state.editor_channel
+        queue.register("old-editor", catalog)
+        waiting = queue.submit("write", {}, "old-job")
+        claimed = queue.submit("write", {}, "old-job")
+        queue.approve(claimed["id"])
+        self.assertEqual(queue.poll("old-editor")["call"]["id"], claimed["id"])
+        self.state.close()
+        self.state = NexusState(CONFIG, self.directory.name)
+        queue = self.state.editor_channel
+        queue.register("new-editor", catalog)
+        self.assertIsNone(queue.poll("new-editor")["call"])
+        self.assertEqual(queue.list_approvals()["approvals"], [])
+        self.assertEqual({item["kind"] for item in self.state.list_recovery()["items"]}, {"approval", "call"})
+        retry = self.state.resolve_recovery("call:" + waiting["id"], rerun=True)
+        self.assertNotEqual(retry["id"], waiting["id"])
+        self.assertEqual(retry["status"], "waiting_approval")
+        self.assertEqual(queue.get(retry["id"])["task_id"], "")
+        self.assertIsNone(queue.poll("new-editor")["call"])
+        self.state.resolve_recovery("call:" + claimed["id"])
+        queue.approve(retry["id"])
+        self.assertEqual(queue.poll("new-editor")["call"]["id"], retry["id"])
+        queue.reply(retry["id"], "new-editor", queue.calls[retry["id"]]["lease"], {"success": True})
+        self.state.close()
+        self.state = NexusState(CONFIG, self.directory.name)
+        self.assertEqual(self.state.list_recovery()["items"], [])
+
+    def test_extension_pairing_is_session_only_and_survives_service_worker_restart(self):
+        node = shutil.which("node")
+        if not node:
+            self.fail("Node.js is required to verify extension session storage")
+        script = r'''
+const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const code = fs.readFileSync(process.argv[1], 'utf8');
+const session = {}, local = {pairing: {token: 'legacy'}, connections: {}, activeJobs: {}, clientId: 'old'};
+let localWrites = 0, lastToken;
+const area = data => ({get: async key => ({[key]: data[key]}), set: async values => Object.assign(data, values), remove: async keys => keys.forEach(k => delete data[k])});
+function worker() {
+  const chrome = {storage: {session: area(session), local: {...area(local), set: async () => {localWrites++; throw Error('local credential write');}}},
+    runtime: {id: 'test', onMessage: {addListener() {}}}, alarms: {create: async () => {}, onAlarm: {addListener() {}}},
+    tabs: {get: async () => ({id: 1, url: 'https://chatgpt.com/test'})}};
+  const context = vm.createContext({chrome, URL, crypto: {randomUUID: () => 'new-client'}, AbortSignal,
+    fetch: async (url, options) => {lastToken=options.headers.Authorization; return {ok: true, json: async () => ({connected: true})};}});
+  vm.runInContext(code, context);
+  return context;
+}
+(async () => {
+  let context = worker();
+  await context.pairTab({pairing: JSON.stringify({url: 'http://127.0.0.1:12345', token: 't'.repeat(43)}), tabId: 1});
+  assert.equal(localWrites, 0); assert.deepEqual(Object.keys(local), []);
+  assert.equal(session.pairing.token, 't'.repeat(43)); assert.equal(session.connections['browser.chatgpt'].tabId, 1);
+  context = worker(); await context.api('/v1/health'); assert.equal(lastToken, 'Bearer '+session.pairing.token);
+  for (const key of Object.keys(session)) delete session[key];
+  await assert.rejects(() => context.api('/v1/health'), /Pair the extension first/);
+})().catch(error => {console.error(error.message); process.exitCode=1;});
+'''
+        extension = Path(__file__).resolve().parent.parent / "BrowserExtension/background.js"
+        result = subprocess.run([node, "-e", script, str(extension)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
     def test_task_id_in_provider_mcp_arguments_for_new_and_resumed_jobs(self):
         for transport in ("codex", "claude"):
             for session in ("", "existing-session"):
@@ -265,7 +366,8 @@ class BridgeTests(unittest.TestCase):
             privileged = [("/v1/editor/catalog", {"editor_id": "editor", "catalog": catalog}),
                 ("/v1/editor/poll", {"editor_id": "editor"}),
                 ("/v1/editor/reply", {}), ("/v1/editor/calls/unknown/approve", {}),
-                ("/v1/editor/calls/unknown/reject", {}), ("/v1/shutdown", {}), ("/v1/tasks/job-42/undo", {})]
+                ("/v1/editor/calls/unknown/reject", {}), ("/v1/shutdown", {}), ("/v1/tasks/job-42/undo", {}),
+                ("/v1/recovery/job:unknown/rerun", {}), ("/v1/recovery/job:unknown/dismiss", {})]
             for route, body in privileged:
                 self.assertEqual(post(route, body, client_token)[0], 403, route)
             self.assertFalse(self.state.editor_channel.is_connected())

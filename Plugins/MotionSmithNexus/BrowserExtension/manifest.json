@@ -1,5 +1,6 @@
 {
   "manifest_version": 3,
+  "minimum_chrome_version": "102",
   "name": "MotionSmith Nexus Browser Relay",
   "version": "0.1.0",
   "description": "Relay explicit prompts and selected replies between your browser LLM and Unreal.",
