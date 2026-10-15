@@ -275,7 +275,7 @@ void SNexusPanel::Construct(const FArguments&)
                     .Font(Font(14, true)).ColorAndOpacity(Gold).AutoWrapText(true) ]
                 + SHorizontalBox::Slot().AutoWidth().Padding(8, 0, 0, 0)
                 [ SNew(SButton).ButtonStyle(&QuietButtonStyle).OnClicked(this, &SNexusPanel::ToggleBridge)
-                    .IsEnabled_Lambda([this]() { const auto P = FNexusBridgeProcess::Get(); return P && !P->IsSwitching() && Turns.IsEmpty() && !bSubmitting && PendingApprovals.IsEmpty() && !bApprovalsBusy; })
+                    .IsEnabled_Lambda([this]() { const auto P = FNexusBridgeProcess::Get(); return P && !P->IsSwitching() && Turns.IsEmpty() && !bSubmitting && !bTaskActionBusy && PendingApprovals.IsEmpty() && !bApprovalsBusy; })
                     .ToolTipText(FText::FromString(TEXT("Turn the local bridge on or off. Available when no task or approval is active.")))
                     [ SNew(STextBlock).Font(Font(9, true))
                         .Text_Lambda([this]()
@@ -473,12 +473,12 @@ void SNexusPanel::Construct(const FArguments&)
                                     .Text_Lambda([this]() { return FText::FromString(Status); }) ]
                                 + SHorizontalBox::Slot().AutoWidth().Padding(8, 0, 0, 0)
                                 [ SNew(SButton).ButtonStyle(&QuietButtonStyle)
-                                    .IsEnabled_Lambda([this]() { return bBridgeOnline && Turns.IsEmpty() && !bSubmitting && !bRefreshing && !bHistoryBusy; })
+                                    .IsEnabled_Lambda([this]() { return bBridgeOnline && Turns.IsEmpty() && !bSubmitting && !bRefreshing && !bHistoryBusy && !bTaskActionBusy; })
                                     .OnClicked_Lambda([this]() { return Send(true); })
                                     [ SNew(STextBlock).Text(FText::FromString(TEXT("Team review"))).Font(Font(9)).ColorAndOpacity(Text) ] ]
                                 + SHorizontalBox::Slot().AutoWidth().Padding(8, 0, 0, 0)
                                 [ SNew(SButton).ButtonStyle(&PrimaryButtonStyle)
-                                    .IsEnabled_Lambda([this]() { return !Turns.IsEmpty() || (bBridgeOnline && Selected && Selected->bAvailable && !bSubmitting && !bRefreshing && !bHistoryBusy); })
+                                    .IsEnabled_Lambda([this]() { return !Turns.IsEmpty() || (bBridgeOnline && Selected && Selected->bAvailable && !bSubmitting && !bRefreshing && !bHistoryBusy && !bTaskActionBusy); })
                                     .OnClicked_Lambda([this]() { return Turns.IsEmpty() ? Send(false) : Cancel(); })
                                     [ SNew(STextBlock).Font(Font(10, true)).ColorAndOpacity(Color(TEXT("17140C")))
                                         .Text_Lambda([this]() { return FText::FromString(Turns.IsEmpty() ? TEXT("Send") : TEXT("Stop")); }) ] ] ]
@@ -635,7 +635,11 @@ void SNexusPanel::SaveConversation()
 
 void SNexusPanel::Append(const FString& Text)
 {
-    Log = (Log + Text + LINE_TERMINATOR).Right(60000);
+    const FString Full = Log + Text + LINE_TERMINATOR;
+    int32 RemovedLines = 0;
+    for (int32 I = 0; I < Full.Len() - 60000; ++I) if (Full[I] == '\n') ++RemovedLines;
+    for (const auto& Task : TaskCards) if (Task->Line >= 0) Task->Line -= RemovedLines;
+    Log = Full.Right(60000);
     RebuildTranscript();
     SaveConversation();
 }
@@ -727,7 +731,7 @@ void SNexusPanel::OnProviders(bool bOk, const TSharedPtr<FJsonObject>& Data, con
 
 FReply SNexusPanel::Send(bool bBroadcast)
 {
-    if (bSubmitting || !Turns.IsEmpty() || bRefreshing || bHistoryBusy) return FReply::Handled();
+    if (bSubmitting || !Turns.IsEmpty() || bRefreshing || bHistoryBusy || bTaskActionBusy) return FReply::Handled();
     if (!bBridgeOnline) { Status = TEXT("Start the local bridge, then refresh connections."); return FReply::Handled(); }
     const FString Prompt = PromptBox->GetText().ToString().TrimStartAndEnd();
     if (Prompt.IsEmpty()) { Status = TEXT("Enter a message"); return FReply::Handled(); }
@@ -818,6 +822,7 @@ EActiveTimerReturnType SNexusPanel::Poll(double, float)
     }
     PollApprovals();
     PollRecovery();
+    PollTasks();
     TArray<FString> Ids;
     Turns.GetKeys(Ids);
     for (const FString& Id : Ids)
@@ -897,7 +902,7 @@ void SNexusPanel::RebuildRecovery()
 
 FReply SNexusPanel::HandleRecovery(const FString& Id, bool bRerun, bool bWriting)
 {
-    if (bRecoveryActionBusy || (bRerun && (bSubmitting || !Turns.IsEmpty() || bHistoryBusy))) return FReply::Handled();
+    if (bRecoveryActionBusy || bTaskActionBusy || (bRerun && (bSubmitting || !Turns.IsEmpty() || bHistoryBusy))) return FReply::Handled();
     if (bRerun && bWriting && FMessageDialog::Open(EAppMsgType::YesNo, FText::FromString(
         TEXT("Önceki yazma kısmen uygulanmış olabilir. Sahneyi ve dosyaları kontrol ettiniz mi? İşlem yeniden çalıştırılsın mı?"))) != EAppReturnType::Yes)
         return FReply::Handled();
@@ -912,6 +917,7 @@ FReply SNexusPanel::HandleRecovery(const FString& Id, bool bRerun, bool bWriting
             if (Data && Data->TryGetStringField(TEXT("conversation_id"), NewId))
             {
                 SaveConversation();
+                TaskCards.Empty();
                 Conversation = NewId;
                 Data->TryGetStringField(TEXT("title"), ConversationTitle);
                 Data->TryGetStringField(TEXT("workspace"), Workspace);
@@ -1187,6 +1193,12 @@ void SNexusPanel::OnPolled(const FString& Id, bool bOk, const TSharedPtr<FJsonOb
     Status = Turn->Provider + TEXT(": ") + State;
     if (State == TEXT("completed") || State == TEXT("failed") || State == TEXT("cancelled"))
     {
+        auto Task = MakeShared<FNexusTaskCard>();
+        Task->Id = Id; Task->Provider = Turn->Provider;
+        Task->Line = 0;
+        for (const TCHAR Ch : Log) if (Ch == '\n') ++Task->Line;
+        --Task->Line;
+        if (!TaskCards.ContainsByPredicate([&Id](const auto& Entry) { return Entry->Id == Id; })) TaskCards.Add(Task);
         FString LastError;
         Data->TryGetStringField(TEXT("connection_error"), LastError);
         for (const auto& Provider : Providers)
@@ -1196,6 +1208,7 @@ void SNexusPanel::OnPolled(const FString& Id, bool bOk, const TSharedPtr<FJsonOb
         RebuildAgents();
         LoadHistory();
         RefreshDiagnostics();
+        RebuildTranscript();
     }
     SaveConversation();
 }
@@ -1216,8 +1229,9 @@ FReply SNexusPanel::Cancel()
 
 FReply SNexusPanel::NewConversation()
 {
-    if (!Turns.IsEmpty() || bSubmitting || bHistoryBusy) return FReply::Handled();
+    if (!Turns.IsEmpty() || bSubmitting || bHistoryBusy || bTaskActionBusy) return FReply::Handled();
     SaveConversation();
+    TaskCards.Empty();
     Conversation = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphens);
     ConversationTitle = TEXT("New conversation");
     ContextAttachments.Empty();
@@ -1419,7 +1433,7 @@ void SNexusPanel::LoadHistory()
 
 void SNexusPanel::OpenConversation(TSharedPtr<FNexusConversation> Item)
 {
-    if (!Item || Item->Id == Conversation || !bBridgeOnline || bHistoryBusy || bSubmitting || !Turns.IsEmpty()) return;
+    if (!Item || Item->Id == Conversation || !bBridgeOnline || bHistoryBusy || bSubmitting || !Turns.IsEmpty() || bTaskActionBusy) return;
     bHistoryBusy = true;
     SaveConversation();
     Bridge->Get(TEXT("/v1/conversations/") + FGenericPlatformHttp::UrlEncode(Item->Id), FNexusResponse::CreateSPLambda(this,
@@ -1431,6 +1445,7 @@ void SNexusPanel::OpenConversation(TSharedPtr<FNexusConversation> Item)
             ConversationTitle = Item->Title;
             Data->TryGetStringField(TEXT("workspace"), Workspace);
             Data->TryGetStringField(TEXT("transcript"), Log);
+            LoadTaskCards(Data);
             ModelChoices.Empty(); EffortChoices.Empty();
             const TSharedPtr<FJsonObject>* Options;
             if (Data->TryGetObjectField(TEXT("provider_options"), Options))
@@ -1478,7 +1493,7 @@ void SNexusPanel::OpenConversation(TSharedPtr<FNexusConversation> Item)
 
 FReply SNexusPanel::RenameConversation()
 {
-    if (bHistoryBusy || bSubmitting || !Turns.IsEmpty()) return FReply::Handled();
+    if (bHistoryBusy || bSubmitting || !Turns.IsEmpty() || bTaskActionBusy) return FReply::Handled();
     const FString Title = TitleBox->GetText().ToString().TrimStartAndEnd();
     if (Title.IsEmpty() || Title.Len() > 120) { Status = TEXT("Title must contain 1..120 characters"); return FReply::Handled(); }
     bHistoryBusy = true;
@@ -1497,7 +1512,7 @@ FReply SNexusPanel::RenameConversation()
 
 FReply SNexusPanel::DeleteConversation()
 {
-    if (bHistoryBusy || bSubmitting || !Turns.IsEmpty()) return FReply::Handled();
+    if (bHistoryBusy || bSubmitting || !Turns.IsEmpty() || bTaskActionBusy) return FReply::Handled();
     if (FMessageDialog::Open(EAppMsgType::YesNo, FText::FromString(TEXT("Delete this conversation from Nexus history? This removes its saved transcript and Nexus resume links."))) != EAppReturnType::Yes)
         return FReply::Handled();
     bHistoryBusy = true;
@@ -1639,7 +1654,7 @@ FReply SNexusPanel::CopyConversation()
 
 FReply SNexusPanel::ToggleBridge()
 {
-    if (!Turns.IsEmpty() || bSubmitting || !PendingApprovals.IsEmpty()) return FReply::Handled();
+    if (!Turns.IsEmpty() || bSubmitting || bTaskActionBusy || !PendingApprovals.IsEmpty()) return FReply::Handled();
     if (const auto Process = FNexusBridgeProcess::Get())
     {
         const bool bEnable = !Process->IsEnabled() || !Process->IsOnline();
@@ -1800,23 +1815,182 @@ TSharedRef<SWidget> SNexusPanel::BuildMessageBody(const FString& Body)
     return Content;
 }
 
+void SNexusPanel::LoadTaskCards(const TSharedPtr<FJsonObject>& Data)
+{
+    TaskCards.Empty();
+    const TArray<TSharedPtr<FJsonValue>>* Tasks;
+    if (!Data->TryGetArrayField(TEXT("tasks"), Tasks)) return;
+    for (const auto& Value : *Tasks)
+    {
+        const auto Entry = Value->AsObject();
+        if (!Entry) continue;
+        auto Task = MakeShared<FNexusTaskCard>();
+        Entry->TryGetStringField(TEXT("id"), Task->Id);
+        Entry->TryGetStringField(TEXT("provider"), Task->Provider);
+        double Line = -1;
+        Entry->TryGetNumberField(TEXT("line"), Line);
+        Task->Line = static_cast<int32>(Line);
+        if (!Task->Id.IsEmpty()) TaskCards.Add(Task);
+    }
+    TaskPollIndex = 0;
+    NextTaskPoll = 0;
+}
+
+void SNexusPanel::UpdateTaskCard(const TSharedPtr<FNexusTaskCard>& Task, const TSharedPtr<FJsonObject>& Data)
+{
+    Task->bUndoable = false;
+    Data->TryGetBoolField(TEXT("undoable"), Task->bUndoable);
+    Data->TryGetStringField(TEXT("reason"), Task->Reason);
+    const TSharedPtr<FJsonObject>* Editor;
+    const TSharedPtr<FJsonObject>* Files;
+    int32 Transactions = 0, Packages = 0, FileCount = 0;
+    if (Data->TryGetObjectField(TEXT("editor"), Editor))
+    {
+        const TArray<TSharedPtr<FJsonValue>>* Values;
+        if ((*Editor)->TryGetArrayField(TEXT("transactions"), Values)) Transactions = Values->Num();
+        if ((*Editor)->TryGetArrayField(TEXT("saved_packages"), Values)) Packages = Values->Num();
+    }
+    if (Data->TryGetObjectField(TEXT("files"), Files))
+    {
+        double Remaining = 0;
+        (*Files)->TryGetNumberField(TEXT("remaining"), Remaining);
+        FileCount = static_cast<int32>(Remaining);
+        bool bAvailable = false;
+        (*Files)->TryGetBoolField(TEXT("available"), bAvailable);
+        if (!bAvailable)
+        {
+            FString Reason;
+            (*Files)->TryGetStringField(TEXT("reason"), Reason);
+            Task->Reason += TEXT(" Dosya geri alma kullanılamıyor: ") + Reason;
+        }
+    }
+    Task->Summary = FString::Printf(TEXT("Değişiklikler: %d Editor işlemi, %d dosya, %d kaydedilmiş asset"), Transactions, FileCount, Packages);
+}
+
+TSharedRef<SWidget> SNexusPanel::BuildTaskCard(const TSharedPtr<FNexusTaskCard>& Task)
+{
+    return SNew(SVerticalBox)
+        + SVerticalBox::Slot().AutoHeight()
+        [ SNew(STextBlock).Text(FText::FromString(Task->Provider + TEXT(" · ") + Task->Id.Left(8))).AutoWrapText(true) ]
+        + SVerticalBox::Slot().AutoHeight().Padding(0, 4)
+        [ SNew(STextBlock).Text_Lambda([Task]() { return FText::FromString(Task->Summary + TEXT("\n") + Task->Reason +
+            (Task->Outcome.IsEmpty() ? TEXT("") : TEXT("\n") + Task->Outcome)); }).AutoWrapText(true) ]
+        + SVerticalBox::Slot().AutoHeight()
+        [ SNew(SButton).ButtonStyle(&QuietButtonStyle).Text(FText::FromString(TEXT("Bu görevi geri al")))
+            .IsEnabled_Lambda([this, Task]() { return Task->bUndoable && bBridgeOnline && Turns.IsEmpty() && !bSubmitting && !bHistoryBusy && !bTaskActionBusy && !bRecoveryActionBusy; })
+            .OnClicked_Lambda([this, Task]() { return UndoTask(Task); }) ];
+}
+
+FReply SNexusPanel::UndoTask(const TSharedPtr<FNexusTaskCard>& Task)
+{
+    if (bTaskActionBusy || bRecoveryActionBusy || bSubmitting || !Turns.IsEmpty()) return FReply::Handled();
+    bTaskActionBusy = true;
+    Bridge->Get(TEXT("/v1/tasks/") + FGenericPlatformHttp::UrlEncode(Task->Id), FNexusResponse::CreateSPLambda(this,
+        [this, Task](bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error)
+        {
+            if (!bOk) { Task->Reason = Error; Task->bUndoable = false; bTaskActionBusy = false; return; }
+            UpdateTaskCard(Task, Data);
+            if (!Task->bUndoable) { bTaskActionBusy = false; return; }
+            const FText Confirmation = FText::FromString(TEXT("Bu görevin yaptığı tüm değişiklikler geri alınacak:\n") + Task->Summary +
+                TEXT("\n") + Task->Reason + TEXT("\nGörevden sonra değişen dosyalar atlanacak ve raporlanacak. Devam edilsin mi?"));
+            if (FMessageDialog::Open(EAppMsgType::YesNo, Confirmation) != EAppReturnType::Yes) { bTaskActionBusy = false; return; }
+            Bridge->Post(TEXT("/v1/tasks/") + FGenericPlatformHttp::UrlEncode(Task->Id) + TEXT("/undo"), MakeShared<FJsonObject>(),
+                FNexusResponse::CreateSPLambda(this, [this, Task](bool bAccepted, const TSharedPtr<FJsonObject>& Result, const FString& Failure)
+                {
+                    if (!bAccepted || !Result->TryGetStringField(TEXT("id"), UndoCall))
+                    {
+                        Task->Outcome = TEXT("Geri alma sonucu doğrulanamadı: ") + Failure;
+                        bTaskActionBusy = false; NextTaskPoll = 0; return;
+                    }
+                    UndoCard = Task;
+                    Task->Outcome = TEXT("Geri alma bekleniyor…");
+                }));
+        }));
+    return FReply::Handled();
+}
+
+void SNexusPanel::PollTasks()
+{
+    if (!bBridgeOnline || bShutdown) return;
+    if (!UndoCall.IsEmpty())
+    {
+        if (bUndoPolling) return;
+        bUndoPolling = true;
+        Bridge->Get(TEXT("/v1/editor/calls/") + UndoCall, FNexusResponse::CreateSPLambda(this,
+            [this](bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error)
+            {
+                bUndoPolling = false;
+                if (!bOk)
+                {
+                    if (UndoCard) UndoCard->Outcome = TEXT("Geri alma sonucu doğrulanamadı: ") + Error;
+                    if (Error == TEXT("Unknown tool call"))
+                    { UndoCall.Empty(); UndoCard.Reset(); bTaskActionBusy = false; NextTaskPoll = 0; }
+                    return;
+                }
+                FString State;
+                Data->TryGetStringField(TEXT("status"), State);
+                if (State != TEXT("completed") && State != TEXT("failed")) return;
+                const TSharedPtr<FJsonObject>* Result;
+                if (UndoCard && Data->TryGetObjectField(TEXT("result"), Result))
+                {
+                    UndoCard->Outcome = TEXT("Görev geri alındı.");
+                    if (State == TEXT("failed")) (*Result)->TryGetStringField(TEXT("error"), UndoCard->Outcome);
+                    const TSharedPtr<FJsonObject>* Details;
+                    const TSharedPtr<FJsonObject>* Files;
+                    if ((*Result)->TryGetObjectField(TEXT("data"), Details) && (*Details)->TryGetObjectField(TEXT("files"), Files))
+                    {
+                        FString Failure;
+                        if ((*Files)->TryGetStringField(TEXT("error"), Failure)) UndoCard->Outcome += TEXT("\nDosyalar: ") + Failure;
+                        const TArray<TSharedPtr<FJsonValue>>* Skipped;
+                        if ((*Files)->TryGetArrayField(TEXT("skipped"), Skipped))
+                            for (const auto& Value : *Skipped)
+                            {
+                                const auto Entry = Value->AsObject();
+                                FString Path, Reason;
+                                if (!Entry) continue;
+                                Entry->TryGetStringField(TEXT("path"), Path); Entry->TryGetStringField(TEXT("reason"), Reason);
+                                UndoCard->Outcome += TEXT("\nAtlandı: ") + Path + TEXT(" — ") + Reason;
+                            }
+                    }
+                }
+                UndoCall.Empty(); UndoCard.Reset(); bTaskActionBusy = false; NextTaskPoll = 0;
+            }));
+        return;
+    }
+    if (bTaskQueryBusy || bTaskActionBusy || bHistoryBusy || TaskCards.IsEmpty() || FPlatformTime::Seconds() < NextTaskPoll) return;
+    TaskPollIndex %= TaskCards.Num();
+    const auto Task = TaskCards[TaskPollIndex++];
+    bTaskQueryBusy = true;
+    NextTaskPoll = FPlatformTime::Seconds() + 2;
+    Bridge->Get(TEXT("/v1/tasks/") + FGenericPlatformHttp::UrlEncode(Task->Id), FNexusResponse::CreateSPLambda(this,
+        [this, Task](bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error)
+        {
+            bTaskQueryBusy = false;
+            if (bOk) UpdateTaskCard(Task, Data);
+            else { Task->Reason = Error; Task->bUndoable = false; }
+        }));
+}
+
 void SNexusPanel::RebuildTranscript()
 {
     if (!MessageList) return;
     const bool bFollowLatest = !ChatScroll || DisplayedMessages == 0 ||
         ChatScroll->GetScrollOffsetOfEnd() - ChatScroll->GetScrollOffset() < 32.0f;
     using namespace NexusVisual;
-    struct FCard { FString Speaker, Body; int32 Turn = 0; bool bUser = false; bool bSystem = false; };
+    struct FCard { FString Speaker, Body; int32 Turn = 0, StartLine = 0, EndLine = 0; bool bUser = false; bool bSystem = false; };
     TArray<FCard> Cards;
     TArray<FString> Lines;
     FString Fence;
     int32 TurnNumber = 0;
+    int32 LineNumber = -1;
     Log.ParseIntoArray(Lines, TEXT("\n"), false);
     for (FString Line : Lines)
     {
+        ++LineNumber;
         Line.RemoveFromEnd(TEXT("\r"));
         if (Cards.IsEmpty() && Line == TEXT("New conversation")) continue;
         FCard Card;
+        Card.StartLine = Card.EndLine = LineNumber;
         bool bStartsCard = false;
         // Final status/error records also terminate an unfinished code fence.
         if (!Fence.IsEmpty() && Line.StartsWith(TEXT("[")))
@@ -1858,11 +2032,22 @@ void SNexusPanel::RebuildTranscript()
         }
         else if (!Cards.IsEmpty()) Cards.Last().Body += TEXT("\n") + Line;
         else if (!Line.IsEmpty()) { Card.Speaker = TEXT("NEXUS"); Card.Body = Line; Card.bSystem = true; Cards.Add(MoveTemp(Card)); }
+        if (!Cards.IsEmpty()) Cards.Last().EndLine = LineNumber;
         if (Fence.IsEmpty()) Fence = FenceMarker(BodyLine);
         else if (ClosesFence(BodyLine, Fence)) Fence.Empty();
     }
     MessageList->ClearChildren();
     DisplayedMessages = 0;
+    TSet<FString> RenderedTasks;
+    auto AddTaskFooters = [this, &RenderedTasks](const FCard& Card)
+    {
+        for (const auto& Task : TaskCards)
+            if (Task->Line >= Card.StartLine && Task->Line <= Card.EndLine)
+            {
+                MessageList->AddSlot().AutoHeight().Padding(4, 0, 16, 12)[ BuildTaskCard(Task) ];
+                RenderedTasks.Add(Task->Id);
+            }
+    };
     for (const FCard& Card : Cards)
     {
         if (Card.Body.StartsWith(TEXT("🔧 ")))
@@ -1875,6 +2060,7 @@ void SNexusPanel::RebuildTranscript()
             MessageList->AddSlot().AutoHeight().Padding(4, 0, 4, 12)
             [ SNew(STextBlock).Text(FText::FromString(Card.Speaker + TEXT("  /  ") + Card.Body.TrimStartAndEnd()))
                 .Font(Font(8)).ColorAndOpacity(Card.Body.StartsWith(TEXT("Error: ")) ? Color(TEXT("ED8B8B")) : Muted).AutoWrapText(true) ];
+            AddTaskFooters(Card);
             continue;
         }
         FString CopyText;
@@ -1900,7 +2086,11 @@ void SNexusPanel::RebuildTranscript()
                 [ BuildMessageBody(Card.Body) ]
             ]
         ];
+        AddTaskFooters(Card);
     }
+    for (const auto& Task : TaskCards)
+        if (!RenderedTasks.Contains(Task->Id))
+            MessageList->AddSlot().AutoHeight().Padding(4, 0, 16, 12)[ BuildTaskCard(Task) ];
     if (ChatScroll && bFollowLatest) ChatScroll->ScrollToEnd();
 }
 

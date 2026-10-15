@@ -170,7 +170,7 @@ def finish_files(snapshot):
 
 
 def restore_files(snapshot):
-    """Internal helper only; the Editor-authorized undo endpoint is deferred to B2."""
+    """Restore task files after a successful Editor-authorized task undo."""
     result = {"restored": [], "skipped": []}
     if not snapshot["available"] or not snapshot["finished"]:
         return {**result, "error": snapshot.get("reason") or "Task file snapshot is not finished"}

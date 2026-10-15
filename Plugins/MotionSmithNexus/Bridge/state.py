@@ -13,7 +13,7 @@ import uuid
 
 from providers import run_cli, model_catalog, validate_model, connection_details, connection_error, GEMINI_NATIVE_DISABLED
 from editor_channel import EditorToolQueue
-from task_files import capture_files, finish_files
+from task_files import capture_files, finish_files, restore_files
 
 TERMINAL = {"completed", "failed", "cancelled"}
 RELAY_TTL = 180
@@ -171,7 +171,10 @@ class NexusState:
     def _persist(self):
         write_json(self.directory / "sessions.json", self.sessions)
         # Bound completed history while retaining active jobs.
-        completed = [j for j in self.jobs.values() if j["status"] in TERMINAL and not j.get("recovery_pending")]
+        with self.editor_channel.lock:
+            undoing = {c["task_id"] for c in self.editor_channel.calls.values()
+                       if c.get("kind") == "undo_task" and c["status"] in {"queued", "running"}}
+        completed = [j for j in self.jobs.values() if j["status"] in TERMINAL and not j.get("recovery_pending") and j["id"] not in undoing]
         for job in sorted(completed, key=lambda j: j["created"])[:-200]:
             del self.jobs[job["id"]]
         write_json(self.directory / "jobs.json", self.jobs)
@@ -197,6 +200,15 @@ class NexusState:
     def resolve_recovery(self, identifier, rerun=False):
         with self.lock:
             if identifier.startswith("call:"):
+                with self.editor_channel.lock:
+                    old = self.editor_channel.calls[identifier[5:]]
+                    if rerun and old.get("kind") in {"undo_task", "describe_task"}:
+                        if not old.get("recovery_pending"):
+                            raise ValueError("Recovery item has already been handled")
+                        result = self.undo_task(old["task_id"]) if old["kind"] == "undo_task" else self.editor_channel.submit_task("describe_task", old["task_id"])
+                        old["recovery_pending"] = False
+                        self.editor_channel._persist()
+                        return result
                 return self.editor_channel.resolve_recovery(identifier[5:], rerun)
             if not identifier.startswith("job:"):
                 raise ValueError("Invalid recovery ID")
@@ -225,7 +237,123 @@ class NexusState:
             record = copy.deepcopy(self.conversations[identifier])
             record["jobs"] = [{"id": j["id"], "provider": j["provider"], "cursor": j["cursor"], "mode": j["mode"]}
                               for j in self.jobs.values() if j["conversation_id"] == identifier and j["status"] not in TERMINAL]
+            anchors = {f["id"]: f["line"] for f in record.get("task_footers", [])}
+            record["tasks"] = [{"id": j["id"], "provider": j["provider"], "line": anchors.get(j["id"], -1)}
+                               for j in self.jobs.values() if j["conversation_id"] == identifier and j["status"] in TERMINAL]
             return record
+
+    def _task_ready(self, job):
+        if job["status"] not in TERMINAL or job.get("execution_finished") is False or (job.get("file_snapshot") and not job["file_snapshot"].get("finished")):
+            return "Wait for the task to finish"
+        with self.editor_channel.lock:
+            editor = self.editor_channel.editor
+            if not editor:
+                return "Editor is not connected"
+            if job.get("editor_session") and job["editor_session"] != editor["id"]:
+                return "Editor session changed; this task's transaction history is unavailable"
+            if any(c.get("task_id") == job["id"] and c.get("class") == "write" and
+                   c.get("editor_id") != editor["id"] for c in self.editor_channel.calls.values()):
+                return "Editor session changed; this task's transaction history is unavailable"
+        return ""
+
+    def submit_editor(self, tool, arguments, task_id=""):
+        with self.lock:
+            operation = self.editor_channel.submit(tool, arguments, task_id)
+            call = self.editor_channel.calls[operation["id"]]
+            if task_id in self.jobs and call["class"] == "write":
+                self.jobs[task_id]["editor_session"] = call["editor_id"]
+                self._persist()
+            return operation
+
+    @staticmethod
+    def _append_transcript(record, text):
+        full = record["transcript"] + text
+        removed = full[:-60000].count("\n") if len(full) > 60000 else 0
+        record["transcript"] = full[-60000:]
+        record["task_footers"] = [{**f, "line": f["line"] - removed}
+                                   for f in record.get("task_footers", []) if f["line"] >= removed]
+
+    def describe_task(self, identifier, timeout=8):
+        with self.lock:
+            job = self.jobs[identifier]
+            reason = self._task_ready(job)
+            snapshot = job.get("file_snapshot", {})
+            files = {"available": snapshot.get("available", job["mode"] != "workspace-write"),
+                     "reason": snapshot.get("reason", ""), "changes": copy.deepcopy(snapshot.get("changes", [])),
+                     "restored": list(snapshot.get("restored", []))}
+            files["remaining"] = sum(c["path"] not in files["restored"] for c in files["changes"])
+            operation = self.editor_channel.submit_task("describe_task", identifier) if not reason else None
+        editor = {}
+        if operation:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                call = self.editor_channel.get(operation["id"])
+                if call["status"] in TERMINAL:
+                    result = call["result"] or {}
+                    if result.get("success"):
+                        editor = result.get("data", {})
+                    else:
+                        reason = result.get("error", "Editor description failed")
+                    break
+                time.sleep(0.02)
+            else:
+                reason = "Editor task description timed out"
+        count = len(editor.get("transactions", [])) + len(editor.get("saved_packages", []))
+        has_changes = count > 0 or files["remaining"] > 0
+        if not reason and editor.get("undone") and not files["remaining"]:
+            reason = "Task has already been undone"
+        elif not reason and not editor.get("undoable", False) and not (editor.get("reason") == "unknown task" and files["remaining"] > 0 and not job.get("editor_session")):
+            reason = editor.get("reason") or "Editor cannot undo this task"
+        elif not reason and not has_changes:
+            reason = "Nothing to undo" if files["available"] else files["reason"] or "File snapshot is unavailable"
+        if not reason and self.editor_channel.undo_pending():
+            reason = "Task undo is in progress"
+        return {"task_id": identifier, "editor": editor, "files": files, "undoable": not reason, "reason": reason}
+
+    def undo_task(self, identifier):
+        with self.lock:
+            job = self.jobs[identifier]
+            previous = job.get("undo_call")
+            if previous and previous in self.editor_channel.calls:
+                call = self.get_editor_call(previous)
+                if call["status"] in {"queued", "running", "completed"}:
+                    return {"id": previous, "status": call["status"]}
+            reason = self._task_ready(job)
+            if reason:
+                raise ValueError(reason)
+            if any(j["status"] not in TERMINAL and j["mode"] == "workspace-write" for j in self.jobs.values()):
+                raise ValueError("Finish active write jobs before undoing a task")
+            operation = self.editor_channel.submit_task("undo_task", identifier)
+            job["undo_call"] = operation["id"]
+            self._persist()
+            return operation
+
+    def get_editor_call(self, identifier):
+        with self.lock:
+            call = self.editor_channel.get(identifier)
+            with self.editor_channel.lock:
+                raw = self.editor_channel.calls[identifier]
+                if raw.get("kind") == "undo_task" and call["status"] == "completed":
+                    job = self.jobs.get(call["task_id"])
+                    if job and job.get("undo_result"):
+                        call["result"] = {"success": True, "data": copy.deepcopy(job["undo_result"])}
+                    else:
+                        call["status"] = "failed"
+                        call["result"] = {"success": False, "error": "Editor undo completed but file restore was interrupted; verify files manually"}
+            return call
+
+    def reply_editor(self, identifier, editor_id, lease, result):
+        with self.lock:
+            accepted = self.editor_channel.reply(identifier, editor_id, lease, result)
+            with self.editor_channel.lock:
+                call = self.editor_channel.calls[identifier]
+                job = self.jobs.get(call["task_id"])
+                if call.get("kind") == "undo_task" and call["status"] == "completed" and job and not job.get("undo_result"):
+                    snapshot = job.get("file_snapshot")
+                    files = restore_files(snapshot) if snapshot else {"restored": [], "skipped": []}
+                    job["undo_result"] = {"editor": copy.deepcopy(result), "files": files}
+                    self._persist()
+            return accepted
 
     def rename_conversation(self, identifier, title):
         if not isinstance(title, str) or not title.strip() or len(title) > 120:
@@ -239,6 +367,8 @@ class NexusState:
 
     def delete_conversation(self, identifier):
         with self.lock:
+            if self.editor_channel.undo_pending():
+                raise ValueError("Task undo is in progress")
             if identifier not in self.conversations:
                 raise KeyError(identifier)
             if any(j["conversation_id"] == identifier and j["status"] not in TERMINAL for j in self.jobs.values()):
@@ -251,6 +381,8 @@ class NexusState:
 
     def clear_all_conversations(self):
         with self.lock:
+            if self.editor_channel.undo_pending():
+                raise ValueError("Task undo is in progress")
             self.conversations.clear()
             self.jobs = {k: j for k, j in self.jobs.items() if j["status"] not in TERMINAL or j.get("recovery_pending")}
             self.sessions.clear()
@@ -271,7 +403,10 @@ class NexusState:
         if record:
             prefix = "🔧 " + kind + " " if kind in {"tool_call", "tool_result"} else "Error: " if kind == "error" else ""
             display = prefix + str(text)[:64000]
-            record["transcript"] = (record["transcript"] + "[" + job["provider"] + "] " + display + "\n")[-60000:]
+            self._append_transcript(record, "[" + job["provider"] + "] " + display + "\n")
+            if kind in {"completed", "cancelled", "error"} and job["status"] in TERMINAL:
+                record["task_footers"] = [f for f in record["task_footers"] if f["id"] != job["id"]]
+                record["task_footers"].append({"id": job["id"], "line": record["transcript"].count("\n") - 1})
             record["updated"] = time.time()
 
     def expire(self):
@@ -355,6 +490,8 @@ class NexusState:
         self.expire()
         with self.lock:
             active = [j for j in self.jobs.values() if j["status"] not in TERMINAL]
+            if mode == "workspace-write" and self.editor_channel.undo_pending():
+                raise ValueError("Task undo is in progress")
             selections = request.get("provider_options", {})
             if not isinstance(selections, dict):
                 raise ValueError("Invalid provider options")
@@ -387,7 +524,7 @@ class NexusState:
                 raise ValueError("Conversation belongs to a different workspace; start a new conversation")
             if record["title"] == "New conversation":
                 record["title"] = " ".join(prompt.split())[:80]
-            record["transcript"] = (record["transcript"] + "You: " + prompt.strip() + "\n")[-60000:]
+            self._append_transcript(record, "You: " + prompt.strip() + "\n")
             record["updated"] = time.time()
             record["providers"] = list(dict.fromkeys(record["providers"] + identifiers))
             record["last_provider"] = identifiers[0]
@@ -417,6 +554,7 @@ class NexusState:
             if job["status"] in TERMINAL:
                 return
             job["status"] = "running"
+            job["execution_finished"] = False
             self._log("job_running", job)
             session_id = self.sessions.get(job["session_key"], "")
             job["state_dir"] = str(self.directory)
@@ -451,6 +589,7 @@ class NexusState:
             if snapshot is not None:
                 finish_files(snapshot)
             with self.lock:
+                job["execution_finished"] = True
                 if snapshot is not None:
                     job["file_snapshot"] = snapshot
                     job["changed_files"] = copy.deepcopy(snapshot["changes"])

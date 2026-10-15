@@ -88,3 +88,11 @@ Kabul: yol güvenliği (`..`, mutlak, `:`/ADS, link/junction reddi), görevden s
 
 **B3-fix (Codex):** Git modunda `_candidates` **tüm takip edilen dosyaları** (binary `.uasset/.umap` dahil, `_text` kontrolü atlanarak) yedekliyor. Gerçek UE projesinde `Content/` git'te → 50 MB bütçesi hemen dolar ve her write job'ında dosya geri alma "kullanılamaz" olur; her job'da da gereksiz kopyalama yapılır. **Düzeltme:** git modunda da aday kümesi git'siz modla aynı kuralla sınırlansın (`Source/`, `Config/`, `Plugins/*/Source`, `*.ini`, `*.py` + metin dosyaları); `Content/` ve binary dosyalar hariç (Editor asset'leri A3 paket yedeğiyle korunur). Test: git'li workspace'te büyük takip edilen `.uasset` snapshot'ı devre dışı bırakmıyor.
 
+## B C++ teslim kontrolü (Codex, 2026-10-15)
+
+B1 son madde, B2 ve B4 uygulandı: TaskId overload'u; ayrı describe/undo çağrıları; yalnız Editor kimliğiyle başlatılan, tekrar teslim edilmeyen undo; Editor başarısından sonra hash korumalı dosya geri yükleme; görev mesajı altında sayılar, görünür ret nedeni, buton ve onay diyaloğu. Undo sürerken yeni yazmalar engellenir; Editor oturumu değişmiş görevlerin transaction geçmişi kullanılmaz. Bridge: **80/80 PASS**.
+
+`POST /v1/tasks/<id>/undo` asenkron `{id, status}` döndürür; sonuç `/v1/editor/calls/<id>` üzerinden izlenir. Sonuçta `data.editor` ve `data.files` (geri yüklenen/atlanan dosyalar) ayrı raporlanır. Agent kataloğunda `undo_task` bulunmaz; genel tool çağrı yolu da bunu reddeder.
+
+Kendi C++ birimleri derlendi; tam UE 5.8 derlemesi, paralel Gemini çalışmasındaki `Private/Tools/NexusToolCaptureSequenceFrame.cpp` içinde `FMovieSceneSequencePlaybackParams` / `EUpdatePositionMethod` tanımları eksik olduğu için durdu (`MovieSceneSequencePlayer.h`). Bu dosyaya dokunulmadı. **Kod tamam, tam derleme ve canlı/panel kabul testi bekliyor.** Log: `Saved/T16-B-build.log`.
+

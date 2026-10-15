@@ -20,6 +20,13 @@ class EditorToolQueue:
             self.interrupt()
 
     def _persist(self):
+        # Description polling must not grow the journal for the lifetime of the Editor.
+        for key in list(self.calls)[:-32]:
+            if len(self.calls) < 200:
+                break
+            call = self.calls[key]
+            if call.get("kind") == "describe_task" and call["status"] in {"completed", "failed"} and not call.get("recovery_pending"):
+                del self.calls[key]
         if self.journal:
             temporary = self.journal.with_suffix(".json.tmp")
             temporary.write_text(json.dumps(self.calls, ensure_ascii=False), encoding="utf-8")
@@ -116,6 +123,8 @@ class EditorToolQueue:
             return {"connected": connected, "tools": copy.deepcopy(list(self.editor["tools"].values())) if connected else []}
 
     def submit(self, tool, arguments, task_id=""):
+        if tool == "undo_task":
+            raise ValueError("Task undo requires the Editor task endpoint")
         if not isinstance(tool, str) or not isinstance(arguments, dict) or len(json.dumps(arguments)) > 64000:
             raise ValueError("Invalid tool call")
         if not isinstance(task_id, str) or len(task_id) > 128 or any(not (c.isascii() and (c.isalnum() or c in "_-")) for c in task_id):
@@ -142,6 +151,8 @@ class EditorToolQueue:
                     del self.calls[key]
             identifier = str(uuid.uuid4())
             is_write = descriptor["class"] == "write"
+            if is_write and self.undo_pending():
+                raise ValueError("Task undo is in progress")
             status = "waiting_approval" if is_write else "queued"
             deadline = self.clock() + (300 if is_write else 60)
             self.calls[identifier] = {
@@ -162,6 +173,34 @@ class EditorToolQueue:
             }
             self._persist()
             return {"id": identifier, "status": status}
+
+    def undo_pending(self):
+        with self.lock:
+            return any(c.get("kind") == "undo_task" and c["status"] in {"queued", "running"}
+                       for c in self.calls.values())
+
+    def submit_task(self, kind, task_id):
+        if kind not in {"describe_task", "undo_task"} or not isinstance(task_id, str) or not task_id or len(task_id) > 128 or any(not (c.isascii() and (c.isalnum() or c in "_-")) for c in task_id):
+            raise ValueError("Invalid task request")
+        with self.lock:
+            self.expire()
+            if not self.is_connected():
+                raise ValueError("Editor is not connected")
+            active = [c for c in self.calls.values() if c["status"] in {"queued", "running", "waiting_approval"}]
+            if len(active) >= 32:
+                raise ValueError("Too many pending tool calls")
+            if kind == "undo_task" and any(c.get("class") == "write" for c in active):
+                raise ValueError("Finish pending Editor writes before undoing a task")
+            identifier = str(uuid.uuid4())
+            self.calls[identifier] = {
+                "id": identifier, "kind": kind, "tool": kind, "task_id": task_id,
+                "class": "write" if kind == "undo_task" else "read", "arguments": {},
+                "editor_id": self.editor["id"], "status": "queued", "deadline": self.clock() + 60,
+                "lease": str(uuid.uuid4()), "result": None, "approved": True,
+                "preview": None, "preview_status": "unsupported", "preview_lease": str(uuid.uuid4()),
+            }
+            self._persist()
+            return {"id": identifier, "status": "queued"}
 
     def list_approvals(self):
         with self.lock:
@@ -223,6 +262,14 @@ class EditorToolQueue:
             for status in ("running", "queued"):
                 for call in self.calls.values():
                     if call["editor_id"] == identifier and call["status"] == status:
+                        if call.get("kind") in {"describe_task", "undo_task"}:
+                            if call["kind"] == "undo_task" and status == "running":
+                                self._interrupted(call)  # An undo is a write too; never redeliver it.
+                                self._persist()
+                                continue
+                            call["status"] = "running"
+                            self._persist()
+                            return {"call": {k: copy.deepcopy(call[k]) for k in ("id", "kind", "task_id", "lease")}}
                         descriptor = self.editor["tools"].get(call["tool"])
                         if not descriptor or descriptor["class"] not in {"read", "write"}:
                             call["status"] = "failed"

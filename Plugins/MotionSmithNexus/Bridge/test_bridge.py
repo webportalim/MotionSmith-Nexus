@@ -34,6 +34,191 @@ CONFIG = {
 
 
 class BridgeTests(unittest.TestCase):
+    def test_file_only_task_can_undo_and_editor_session_ownership_survives_call_pruning(self):
+        source = Path(self.directory.name) / "code.py"
+        source.write_bytes(b"original")
+        def runner(*args):
+            source.write_bytes(b"task edit")
+            return ""
+        self.state.runner = runner
+        identifier = self.state.submit(self.request(["codex"], mode="workspace-write"))[0]["id"]
+        self.wait_terminal(identifier)
+        channel = self.state.editor_channel
+        channel.register("editor", {"tools": [{"name": "write", "class": "write"}]})
+        def describe():
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                call = channel.poll("editor")["call"]
+                if call:
+                    channel.reply(call["id"], "editor", call["lease"], {"success": True, "data": {
+                        "transactions": [], "saved_packages": [], "undoable": False, "reason": "unknown task"}})
+                    return
+                time.sleep(0.01)
+        worker = threading.Thread(target=describe)
+        worker.start()
+        description = self.state.describe_task(identifier)
+        worker.join(timeout=2)
+        self.assertTrue(description["undoable"], description["reason"])
+        self.assertEqual(description["files"]["remaining"], 1)
+        footer = self.state.get_conversation("chat")["tasks"][0]
+        transcript = self.state.get_conversation("chat")["transcript"].splitlines()
+        self.assertEqual(footer["id"], identifier)
+        self.assertEqual(transcript[footer["line"]], "[codex] Turn completed")
+        self.state.submit_editor("write", {}, identifier)
+        self.assertEqual(self.state.jobs[identifier]["editor_session"], "editor")
+        channel.calls.clear()  # Older call history may be pruned independently of jobs.
+        channel.editor["seen"] = 0
+        channel.register("new-editor", {"tools": []})
+        description = self.state.describe_task(identifier)
+        self.assertFalse(description["undoable"])
+        self.assertIn("session changed", description["reason"])
+        with self.assertRaisesRegex(ValueError, "session changed"):
+            self.state.undo_task(identifier)
+
+    def test_cancelled_writer_must_finish_before_task_undo(self):
+        identifier = self.state.submit(self.request(["codex"], mode="workspace-write"))[0]["id"]
+        self.assertTrue(self.started.wait(2))
+        self.state.cancel(identifier)
+        self.state.jobs[identifier]["execution_finished"] = False
+        self.state.editor_channel.register("editor", {"tools": []})
+        with self.assertRaisesRegex(ValueError, "Wait for the task"):
+            self.state.undo_task(identifier)
+
+    def test_task_undo_http_editor_only_restores_files_after_success_and_reports_later_edits(self):
+        root = Path(self.directory.name)
+        source, later = root / "code.py", root / "later.py"
+        source.write_bytes(b"original")
+        later.write_bytes(b"original later")
+        def runner(*args):
+            source.write_bytes(b"task edit")
+            later.write_bytes(b"task later")
+            return ""
+        self.state.runner = runner
+        identifier = self.state.submit(self.request(["codex"], mode="workspace-write"))[0]["id"]
+        self.wait_terminal(identifier)
+        later.write_bytes(b"user edit")
+        channel = self.state.editor_channel
+        channel.register("editor", {"tools": []})
+        server = NexusServer(("127.0.0.1", 0), self.state, "c" * 43)
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        stopped = threading.Event()
+        seen = []
+        def editor():
+            while not stopped.wait(0.01):
+                call = channel.poll("editor")["call"]
+                if call:
+                    seen.append(call)
+                    result = {"success": True, "data": {"transactions": [{"id": "tx"}],
+                              "saved_packages": [], "undoable": True, "reason": ""}}
+                    self.state.reply_editor(call["id"], "editor", call["lease"], result)
+        worker = threading.Thread(target=editor, daemon=True)
+        worker.start()
+        def request(route, body=None, client=False):
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+            headers = {"Authorization": "Bearer " + (server.token if client else server.editor_token), "Content-Type": "application/json"}
+            connection.request("GET" if body is None else "POST", route, json.dumps(body) if body is not None else None, headers)
+            response = connection.getresponse()
+            result = response.status, json.loads(response.read())
+            connection.close()
+            return result
+        route = "/v1/tasks/" + identifier
+        try:
+            self.assertEqual(request(route + "/undo", {}, client=True)[0], 403)
+            self.assertEqual(request("/v1/editor/calls", {"tool": "undo_task", "arguments": {"task_id": identifier}}, client=True)[0], 400)
+            code, description = request(route, client=True)
+            self.assertEqual(code, 200)
+            self.assertTrue(description["undoable"])
+            self.assertEqual(description["files"]["remaining"], 2)
+            self.assertEqual(len(description["editor"]["transactions"]), 1)
+            self.assertEqual(source.read_bytes(), b"task edit")  # Describing never restores files.
+            code, operation = request(route + "/undo", {})
+            self.assertEqual(code, 200)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                call = request("/v1/editor/calls/" + operation["id"])[1]
+                if call["status"] in {"completed", "failed"}:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(call["status"], "completed")
+            files = call["result"]["data"]["files"]
+            self.assertEqual(files["restored"], ["code.py"])
+            self.assertEqual(files["skipped"], [{"path": "later.py", "reason": "File changed after this task"}])
+            self.assertEqual(source.read_bytes(), b"original")
+            self.assertEqual(later.read_bytes(), b"user edit")
+            self.assertEqual(request(route + "/undo", {})[1]["id"], operation["id"])
+            self.assertEqual([c["kind"] for c in seen], ["describe_task", "undo_task"])
+            self.assertTrue(all(c["task_id"] == identifier for c in seen))
+            self.assertTrue(all("tool" not in c for c in seen))
+        finally:
+            stopped.set(); worker.join(timeout=2)
+            server.shutdown(); server.server_close(); serving.join(timeout=2)
+
+    def test_task_undo_rejection_never_restores_files_and_blocks_overlapping_writes(self):
+        source = Path(self.directory.name) / "code.py"
+        source.write_bytes(b"original")
+        def runner(*args):
+            source.write_bytes(b"task edit")
+            return ""
+        self.state.runner = runner
+        identifier = self.state.submit(self.request(["codex"], mode="workspace-write"))[0]["id"]
+        self.wait_terminal(identifier)
+        channel = self.state.editor_channel
+        channel.register("editor", {"tools": [{"name": "write", "class": "write"}]})
+        operation = self.state.undo_task(identifier)
+        with self.assertRaisesRegex(ValueError, "undo is in progress"):
+            self.state.submit(self.request(["codex"], conversation="overlap", mode="workspace-write"))
+        with self.assertRaisesRegex(ValueError, "undo is in progress"):
+            channel.submit("write", {})
+        with self.assertRaises(ValueError):
+            self.state.clear_all_conversations()
+        call = channel.poll("editor")["call"]
+        self.state.reply_editor(call["id"], "editor", call["lease"], {"success": False, "error": "Later edits exist", "data": {}})
+        self.assertEqual(self.state.get_editor_call(operation["id"])["status"], "failed")
+        self.assertEqual(source.read_bytes(), b"task edit")
+        self.assertNotIn("undo_result", self.state.jobs[identifier])
+        waiting = channel.submit("write", {}, identifier)
+        with self.assertRaisesRegex(ValueError, "pending Editor writes"):
+            self.state.undo_task(identifier)
+        channel.reject(waiting["id"])
+        pending = self.state.submit(self.request(["browser.custom"], conversation="active"))[0]["id"]
+        with self.assertRaisesRegex(ValueError, "Wait for the task"):
+            self.state.undo_task(pending)
+
+    def test_task_undo_is_never_redelivered_or_automatically_finished_after_restart(self):
+        channel = self.state.editor_channel
+        channel.register("editor", {"tools": []})
+        operation = channel.submit_task("undo_task", "job-42")
+        call = channel.poll("editor")["call"]
+        self.assertEqual(call["kind"], "undo_task")
+        self.assertIsNone(channel.poll("editor")["call"])
+        self.assertEqual(channel.get(operation["id"])["status"], "failed")
+        self.assertTrue(channel.recoveries()[0]["recovery_pending"])
+        reloaded = EditorToolQueue(directory=self.directory.name)
+        reloaded.register("new-editor", {"tools": []})
+        self.assertIsNone(reloaded.poll("new-editor")["call"])
+        with self.assertRaisesRegex(ValueError, "Invalid task request"):
+            reloaded.submit_task("undo_task", "../other")
+
+    def test_completed_editor_undo_without_file_receipt_is_read_only_after_crash(self):
+        source = Path(self.directory.name) / "code.py"
+        source.write_bytes(b"original")
+        def runner(*args):
+            source.write_bytes(b"task edit")
+            return ""
+        self.state.runner = runner
+        identifier = self.state.submit(self.request(["codex"], mode="workspace-write"))[0]["id"]
+        self.wait_terminal(identifier)
+        channel = self.state.editor_channel
+        channel.register("editor", {"tools": []})
+        self.state.undo_task(identifier)
+        call = channel.poll("editor")["call"]
+        # Crash window: Editor receipt saved but the authorized file restore never ran.
+        channel.reply(call["id"], "editor", call["lease"], {"success": True, "data": {}})
+        self.assertEqual(self.state.get_editor_call(call["id"])["status"], "failed")
+        self.assertEqual(source.read_bytes(), b"task edit")
+        self.assertNotIn("undo_result", self.state.jobs[identifier])
+
     def test_interrupted_write_job_is_reported_not_started_and_reruns_in_fresh_session(self):
         identifier = self.state.submit(self.request(["browser.custom"], conversation="old-session"))[0]["id"]
         record = dict(self.state.jobs[identifier])

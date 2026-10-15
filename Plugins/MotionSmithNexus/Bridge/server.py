@@ -148,12 +148,14 @@ class NexusHandler(BaseHTTPRequestHandler):
                 result = self.server.state.log_tail(int(parse_qs(parts.query).get("limit", ["50"])[0]))
             elif parts.path == "/v1/recovery":
                 result = self.server.state.list_recovery()
+            elif parts.path.startswith("/v1/tasks/") and len(parts.path.split("/")) == 4:
+                result = self.server.state.describe_task(unquote(parts.path.split("/")[3]))
             elif parts.path == "/v1/editor/catalog":
                 result = self.server.state.editor_channel.catalog()
             elif parts.path == "/v1/editor/approvals":
                 result = self.server.state.editor_channel.list_approvals()
             elif parts.path.startswith("/v1/editor/calls/"):
-                result = self.server.state.editor_channel.get(unquote(parts.path.split("/")[4]))
+                result = self.server.state.get_editor_call(unquote(parts.path.split("/")[4]))
             elif parts.path.startswith("/v1/conversations/"):
                 result = self.server.state.get_conversation(unquote(parts.path.split("/")[3]))
             elif parts.path.startswith("/v1/jobs/"):
@@ -199,7 +201,7 @@ class NexusHandler(BaseHTTPRequestHandler):
             elif path == "/v1/editor/poll":
                 result = state.editor_channel.poll(body.get("editor_id"))
             elif path == "/v1/editor/calls":
-                result = state.editor_channel.submit(body.get("tool"), body.get("arguments", {}), body.get("task_id", ""))
+                result = state.submit_editor(body.get("tool"), body.get("arguments", {}), body.get("task_id", ""))
             elif path.startswith("/v1/editor/calls/") and path.endswith("/approve"):
                 call_id = unquote(path.split("/")[4])
                 result = state.editor_channel.approve(call_id)
@@ -207,7 +209,9 @@ class NexusHandler(BaseHTTPRequestHandler):
                 call_id = unquote(path.split("/")[4])
                 result = state.editor_channel.reject(call_id, body.get("reason"))
             elif path == "/v1/editor/reply":
-                result = state.editor_channel.reply(body.get("id"), body.get("editor_id"), body.get("lease"), body.get("result"))
+                result = state.reply_editor(body.get("id"), body.get("editor_id"), body.get("lease"), body.get("result"))
+            elif path.startswith("/v1/tasks/") and path.endswith("/undo") and len(path.split("/")) == 5:
+                result = state.undo_task(unquote(path.split("/")[3]))
             elif path.startswith("/v1/conversations/") and path.endswith("/rename"):
                 result = state.rename_conversation(unquote(path.split("/")[3]), body.get("title"))
             elif path.startswith("/v1/conversations/") and path.endswith("/delete"):

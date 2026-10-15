@@ -118,7 +118,7 @@ Bir yanıttan "şu agent'a devret": özet + dosya listesi + bulgular yeni görev
 
 ## Phase 4 — Advanced (`docs/phases/phase-4-advanced.md`)
 
-### T16 🔨 Görev bazlı geri alma — [T16-design.md](T16-design.md): A (Gemini) ✅ `874176d` (lider UndoTask çok adım düzeltmesi dahil); B Python ✅; **B C++ (B1 son madde, B2, B4) Codex'te**
+### T16 🔨 Görev bazlı geri alma — [T16-design.md](T16-design.md): A (Gemini) ✅ `874176d` (lider UndoTask çok adım düzeltmesi dahil); B Python ✅; **B C++ kod tamam, 80/80 bridge testi PASS; tam derleme Gemini'nin capture_sequence_frame tür/include hatasında durdu; canlı/panel kabulü bekliyor** (2026-10-15)
 Görev başında checkpoint (git varsa commit/stash; yoksa değişen dosyaların kopyası); Editor tarafında görevin transaction'larını gruplayıp tek "görevi geri al". Değişen dosyalar listesi, commit mesajı önerisi.
 
 ### T17 ✅ PIE otomasyonu (G) — fix-1/fix-2 uygulandı ve lider incelemesi OK (2026-10-15): ticker tabanlı runner, zaman aşımı = aborted; uyarısız derlendi. Canlı Editor testi bir sonraki toparlamada. — lider incelemesi (2026-10-14): `start_pie`/`stop_pie` OK; **`run_automation_tests` düzeltme gerekiyor:**

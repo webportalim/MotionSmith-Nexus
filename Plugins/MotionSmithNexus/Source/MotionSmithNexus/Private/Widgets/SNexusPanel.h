@@ -69,6 +69,13 @@ struct FNexusRecoveryItem
     bool bWriting = false;
 };
 
+struct FNexusTaskCard
+{
+    FString Id, Provider, Summary, Reason = TEXT("Görev durumu sorgulanıyor…"), Outcome;
+    int32 Line = -1;
+    bool bUndoable = false;
+};
+
 class SNexusPanel : public SCompoundWidget
 {
 public:
@@ -87,6 +94,11 @@ private:
     void BuildVisualStyle();
     void RebuildAgents();
     void RebuildTranscript();
+    void LoadTaskCards(const TSharedPtr<FJsonObject>& Data);
+    void PollTasks();
+    void UpdateTaskCard(const TSharedPtr<FNexusTaskCard>& Task, const TSharedPtr<FJsonObject>& Data);
+    TSharedRef<SWidget> BuildTaskCard(const TSharedPtr<FNexusTaskCard>& Task);
+    FReply UndoTask(const TSharedPtr<FNexusTaskCard>& Task);
     void RebuildModels();
     void RebuildConnections();
     void RebuildApprovals();
@@ -163,6 +175,12 @@ private:
     int32 DisplayedMessages = 0;
     bool bBridgeOnline = false;
     TMap<FString, FNexusTurn> Turns;
+    TArray<TSharedPtr<FNexusTaskCard>> TaskCards;
+    FString UndoCall;
+    TSharedPtr<FNexusTaskCard> UndoCard;
+    bool bTaskQueryBusy = false, bTaskActionBusy = false, bUndoPolling = false;
+    double NextTaskPoll = 0;
+    int32 TaskPollIndex = 0;
     FString Workspace;
     FString Conversation;
     FString Log;

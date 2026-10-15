@@ -98,11 +98,12 @@ void FNexusEditorToolChannel::PollCall()
             if (!bOk) { bBusy = false; bRegistered = false; RetryTime = FPlatformTime::Seconds() + 2; return; }
             const TSharedPtr<FJsonObject>* Call;
             if (!Data->TryGetObjectField(TEXT("call"), Call)) { bBusy = false; return; }
-            FString Id, Lease, ToolName, Kind;
+            FString Id, Lease, ToolName, Kind, TaskId;
             (*Call)->TryGetStringField(TEXT("kind"), Kind);
             (*Call)->TryGetStringField(TEXT("id"), Id);
             (*Call)->TryGetStringField(TEXT("lease"), Lease);
             (*Call)->TryGetStringField(TEXT("tool"), ToolName);
+            (*Call)->TryGetStringField(TEXT("task_id"), TaskId);
             const TSharedPtr<FJsonObject>* Arguments;
             const bool bArgumentsOk = (*Call)->TryGetObjectField(TEXT("arguments"), Arguments);
             auto Complete = FOnNexusToolExecutionComplete::CreateSPLambda(this,
@@ -122,14 +123,22 @@ void FNexusEditorToolChannel::PollCall()
                     bBusy = false;
                 });
             const auto Tool = FNexusEditorToolExecutor::Get().FindTool(ToolName);
-            if (Id.IsEmpty() || Lease.IsEmpty() || !bArgumentsOk || !Tool)
+            if (Id.IsEmpty() || Lease.IsEmpty())
+                Complete.Execute(FNexusToolResult::Fail(TEXT("Invalid Editor call identity.")));
+            else if (Kind == TEXT("describe_task") && !TaskId.IsEmpty())
+                Complete.Execute(FNexusToolResult::Ok(FNexusEditorToolExecutor::Get().DescribeTask(TaskId)));
+            else if (Kind == TEXT("undo_task") && !TaskId.IsEmpty())
+                Complete.Execute(FNexusEditorToolExecutor::Get().UndoTask(TaskId));
+            else if (!Kind.IsEmpty() && Kind != TEXT("preview"))
+                Complete.Execute(FNexusToolResult::Fail(TEXT("Unknown Editor call kind.")));
+            else if (!bArgumentsOk || !Tool)
                 Complete.Execute(FNexusToolResult::Fail(TEXT("Invalid or unknown Editor tool call.")));
             else if (Tool->GetClass() == ENexusToolClass::Destructive)
                 Complete.Execute(FNexusToolResult::Fail(TEXT("Destructive Editor tools are disabled.")));
             else if (Kind == TEXT("preview"))
                 Complete.Execute(FNexusEditorToolExecutor::Get().PreviewToolDirect(ToolName, *Arguments));
             else
-                FNexusEditorToolExecutor::Get().ExecuteToolAsync(ToolName, *Arguments, Complete);
+                FNexusEditorToolExecutor::Get().ExecuteToolAsync(ToolName, *Arguments, TaskId, Complete);
         }));
 }
 
