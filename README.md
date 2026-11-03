@@ -130,6 +130,6 @@ Once authenticated, providers are automatically detected and become available in
 
 ## 👤 Author & License
 
-* **Author:** Sertan Koc ([MotionSmith](https://motionsmithai.blogspot.com/p/motionsmith-nexus.html))
+* **Author:** Sertan Koc ([MotionSmith](https://motionsmithai.blogspot.com))
 * **Website & Guide:** [https://motionsmithai.blogspot.com/p/motionsmith-nexus.html](https://motionsmithai.blogspot.com/p/motionsmith-nexus.html)
 * **License:** Licensed under the [MIT License](LICENSE).
