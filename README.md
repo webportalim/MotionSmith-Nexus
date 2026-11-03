@@ -11,35 +11,35 @@
 [![License](https://img.shields.io/badge/License-MIT-orange.svg)](LICENSE)
 [![Website](https://img.shields.io/badge/Website-MotionSmith%20Nexus-purple.svg)](https://motionsmithai.blogspot.com/p/motionsmith-nexus.html)
 
-**MotionSmith Nexus**, Unreal Engine 5.8 editörünü yerel AI kodlama araçlarına (**Codex CLI**, **Claude Code**, **Gemini / Antigravity CLI**) bağlayan, Model Context Protocol (MCP) tabanlı, güvenli ve insan kontrollü bir AI asistanı ve otomasyon eklentisidir.
+**MotionSmith Nexus** is an Unreal Engine 5.8 editor plugin that connects your local AI coding tools (**Codex CLI**, **Claude Code**, **Gemini / Antigravity CLI**) directly to the Unreal Editor via Model Context Protocol (MCP) — secure, human-in-the-loop, privacy-first, and zero API keys required.
 
-[Web Sitesi & Detaylı Dokümantasyon](https://motionsmithai.blogspot.com/p/motionsmith-nexus.html) • [Kurulum Kılavuzu](#kurulum--hızlı-başlangıç) • [Özellikler](#özellikler) • [Mimari](#mimari)
+[Official Website & Documentation](https://motionsmithai.blogspot.com/p/motionsmith-nexus.html) • [Installation Guide](#-installation--quick-start) • [Key Features](#-key-features) • [Architecture](#-architecture)
 
 ---
 
 </div>
 
-## 🌟 Öne Çıkan Özellikler
+## 🌟 Key Features
 
-* 🔐 **Sıfır API Anahtarı & %100 Yerel (Privacy-First):** Ücretli API anahtarı istemez, buluta veri göndermez. Bilgisayarınızda halihazırda oturum açmış olduğunuz yerel aboneliklerinizi (`codex login`, `claude auth login`, `agy login`) kullanır.
-* 🛡️ **İnsan Onay Mekanizması (Approval Flow):** AI ajanlarının editör üzerinde yapacağı tüm yazma/değişiklik işlemleri (`spawn_actor`, `set_transform`, `create_blueprint` vb.) panelde onay kartı olarak bekler. Siz onaylamadan hiçbir sahne veya asset mutasyonu gerçekleşmez.
-* 🛠️ **35+ Yerleşik Unreal Editor MCP Aracı:**
-  * **Aktör & Sahne:** Aktör oluşturma, transform değiştirme, yeniden adlandırma, hiyerarşik bağlama (attach), seçimi okuma.
-  * **Asset Yönetimi:** Arama, referans analizi, çoğaltma, yeniden adlandırma, kaydetme, kaydedilmemiş (dirty) paketleri denetleme.
-  * **Cinematics & Sequencer:** LevelSequence oluşturma, aktör bağlama, keyframe atama, CineCamera shot ve kamera cut ekleme, frame bazlı animasyon denetimi.
-  * **Blueprint & Grafik:** Yeni Blueprint oluşturma, değişken ve fonksiyon düğümleri ekleme, derleme ve hata listesi alma.
-  * **Görsel & Render:** Viewport ve Sequencer karelerini yakalama (frame capture), materyal ve Niagara sistem analizleri.
-  * **Test & Otomasyon:** PIE başlatma/durdurma ve Unreal Engine otomasyon testlerini asenkron çalıştırma.
-* ↩️ **Garantili Geri Alma (Task Undo):** Onaylanan her yazma işlemi tek bir Unreal Engine Transaction adımı olarak kaydedilir; tek tıkla veya Ctrl+Z ile eski haline döner.
-* 📸 **Görsel Bağlam (Visual Context):** Aktif editör penceresini veya Sequencer karelerini tek tuşla prompt bağlamına görsel olarak ekleyin.
-* 🎯 **Hazır Preset Şablonları:** Code Review, Blueprint Hata Çözümü, Sahne Optimizasyonu, Kamera Kurulumu gibi 10 farklı hazır prompt şablonunu çalışma zamanında dinamik kullanın.
-* ⚙️ **Gelişmiş Proje Ayarları:** `Project Settings > Plugins > MotionSmith Nexus` üzerinden izinli içerik yollarını (`/Game`), HTTP zaman aşımını ve bağlam bütçelerini özelleştirin.
+* 🔐 **Zero API Keys & 100% Local (Privacy-First):** No third-party API keys, subscriptions, or cloud servers. Nexus bridges directly to your locally authenticated developer CLI sessions (`codex login`, `claude auth login`, `agy login`). Everything runs on `127.0.0.1` loopback.
+* 🛡️ **Human Approval Flow:** Every write and scene mutation tool (`spawn_actor`, `set_transform`, `create_blueprint`, etc.) pauses on an approval card in the Slate panel. No modifications take place until you inspect the diff and click **Approve**.
+* 🛠️ **35+ Built-in Unreal Editor MCP Tools:**
+  * **Scene & Actor:** Spawn actors, modify transforms, rename, attach/detach hierarchy, query current selection.
+  * **Asset Management:** Asset search, dependency references, duplication, renaming, saving, and dirty package audits.
+  * **Cinematics & Sequencer:** Create LevelSequences, bind actors, set transform keyframes, create CineCameraActor with camera cuts, and inspect channel curves.
+  * **Blueprint & Graph:** Create Blueprints, add variables and function-call nodes, trigger compilation, and inspect compiler errors.
+  * **Visual & Diagnostics:** Capture viewport and Sequencer frames to PNG, inspect Material parameters, and audit Niagara particle systems.
+  * **Testing & PIE:** Start/stop Play-in-Editor (PIE) and run Unreal automation tests asynchronously.
+* ↩️ **Guaranteed Task Undo:** Approved write operations are grouped into transactional steps. If an action fails or isn't what you wanted, single-step Undo (or standard Ctrl+Z) cleanly reverts changes without polluting history.
+* 📸 **Visual Context:** Attach active editor viewports and Sequencer frames with real-time thumbnail previews directly to your prompts.
+* 🎯 **Dynamic Prompt Presets:** 10 pre-configured engineering presets (Code Review, Fix Compile Errors, Optimize Level, Camera Setup, etc.) loaded dynamically from JSON at runtime.
+* ⚙️ **Project Settings Integration:** Easily configure allowed content paths (`/Game`), HTTP timeouts, and context budgets under `Project Settings > Plugins > MotionSmith Nexus`.
 
 ---
 
-## 🏗️ Mimari
+## 🏗️ Architecture
 
-Nexus, Unreal Engine ana iş parçacığını (game thread) asla dondurmayacak şekilde asenkron ve çok katmanlı bir yapıyla tasarlanmıştır:
+Nexus operates asynchronously so the Unreal game thread is never frozen during AI inference or tool execution:
 
 ```mermaid
 flowchart TD
@@ -54,18 +54,18 @@ flowchart TD
     Loopback <--> Gemini[Gemini & Antigravity CLI]
 ```
 
-* **Dahili Python Köprüsü:** Ayrı bir Python kurulumu veya konsol komutu gerektirmez; Unreal Engine'in kendi gömülü Python çalışma ortamını otomatik olarak başlatır.
-* **Yetki İzolasyonu:** İstemci/relay token'ları ile Editör yetkileri birbirinden ayrılmıştır. Dışarıdan veya izinsiz bir istemci asla doğrudan editör yazma işlemi başlatamaz.
+* **Bundled Python Runtime:** No separate Python installation needed; the bridge daemon launches automatically using Unreal Engine's bundled Python 3 environment.
+* **Privilege Separation:** Client/relay tokens and Editor-only tokens are cryptographically isolated. Outside callers cannot bypass human approval or write to unauthorized directories.
 
 ---
 
-## 🚀 Kurulum & Hızlı Başlangıç
+## 🚀 Installation & Quick Start
 
-### Yöntem A: Hazır Paketi Kullanma (Önerilen)
-1. [`dist/MotionSmithNexus-0.2.0-Win64-Prebuilt.zip`](https://github.com/webportalim/MotionSmith-Nexus/releases) arşivini indirin.
-2. Arşiv içerisindeki `MotionSmithNexus` klasörünü Unreal projenizin `Plugins/` dizinine kopyalayın:
+### Method A: Pre-built Release (Recommended)
+1. Download [`dist/MotionSmithNexus-0.2.0-Win64-Prebuilt.zip`](https://github.com/webportalim/MotionSmith-Nexus/releases).
+2. Extract the `MotionSmithNexus` folder directly into your project's `Plugins/` directory:
    ```text
-   Projeniz/
+   YourProject/
    └── Plugins/
        └── MotionSmithNexus/
            ├── Binaries/
@@ -75,61 +75,61 @@ flowchart TD
            ├── Source/
            └── MotionSmithNexus.uplugin
    ```
-3. Unreal Editor 5.8'i açın.
-4. Üst menüden **Window > MotionSmith Nexus** sekmesini açın. Köprü otomatik olarak `BRIDGE ONLINE` durumuna geçecektir.
+3. Open Unreal Editor 5.8.
+4. Go to **Window > MotionSmith Nexus**. The bridge will start automatically and show `BRIDGE ONLINE`.
 
-### Yöntem B: Kaynaktan Derleme
+### Method B: Build from Source
 ```powershell
 git clone https://github.com/webportalim/MotionSmith-Nexus.git
 cd MotionSmith-Nexus
-# Win64 için paketi derleyin:
+# Build the plugin package for Win64:
 & "C:\Program Files\Epic Games\UE_5.8\Engine\Build\BatchFiles\RunUAT.bat" BuildPlugin -Plugin="$PWD\Plugins\MotionSmithNexus\MotionSmithNexus.uplugin" -Package="$PWD\dist\MotionSmithNexus" -TargetPlatforms=Win64 -Rocket
 ```
 
 ---
 
-## 💻 CLI Ön Koşulları
+## 💻 CLI Prerequisites
 
-Nexus, yerel hesabınızla oturum açmış olduğunuz CLI ortamlarıyla konuşur:
+MotionSmith Nexus connects to your existing locally authenticated developer CLIs:
 
 * **Codex (ChatGPT):** `codex login`
 * **Claude Code:** `claude auth login`
-* **Gemini / Antigravity:** `agy auth login` veya `gemini auth login`
+* **Gemini / Antigravity:** `agy auth login` or `gemini auth login`
 
-CLI'larınız giriş yapıldığı anda Nexus panelindeki sağlayıcı listesinde yeşil olarak algılanacak ve seçilebilir hale gelecektir.
+Once authenticated, providers are automatically detected and become available in the Nexus panel.
 
 ---
 
-## 📁 Dizin Yapısı
+## 📁 Repository Structure
 
 ```text
-├── Config/                      # Host proje yapılandırmaları
-├── Content/                     # Test haritaları ve örnek varlıklar
+├── Config/                      # Host project configuration
+├── Content/                     # Test maps and test assets
 ├── Plugins/
-│   └── MotionSmithNexus/        # Dağıtılan Unreal Engine Eklentisi
-│       ├── Binaries/            # Derlenmiş Win64 ikili dosyaları (.dll, .modules)
-│       ├── Bridge/              # Yerel Python loopback bridge ve MCP sunucusu
-│       ├── Config/              # presets.json ve FilterPlugin.ini
-│       ├── Resources/           # Eklenti simgesi (Icon128.png)
-│       ├── Source/              # Slate panel, C++ MCP Tool Executor ve araçlar
+│   └── MotionSmithNexus/        # Distributed Unreal Engine Plugin
+│       ├── Binaries/            # Compiled Win64 binaries (.dll, .modules)
+│       ├── Bridge/              # Local Python loopback bridge and MCP server
+│       ├── Config/              # presets.json and FilterPlugin.ini
+│       ├── Resources/           # Plugin icon (Icon128.png)
+│       ├── Source/              # Slate panel, C++ MCP Tool Executor and tools
 │       └── MotionSmithNexus.uplugin
-├── dist/                        # Fab ve Win64 yayın arşivleri
-├── docs/                        # Mimari kararlar (ADR), denetimler ve görev listesi
-└── LaunchTest.ps1               # Test ortamı hızlı başlatma betiği
+├── dist/                        # Fab and Win64 release archives
+├── docs/                        # Architecture decisions (ADR), audits, checklists
+└── LaunchTest.ps1               # Test environment launcher
 ```
 
 ---
 
-## 🔒 Güvenlik İlkeleri (Security & Safety)
+## 🔒 Security & Safety Boundaries
 
-1. **Yol Sınırlandırması:** AI ajanları varsayılan olarak yalnızca `/Game` içerik yolu altına varlık yazabilir. Sistem veya motor dizinlerine müdahale engellenir.
-2. **Kapanış Temizliği (Ephemeral Chat Lifecycle):** Editör kapandığında veya köprü yeniden başladığında konuşma geçmişi ve geçici promptlar temizlenir; kimlik bilgileri bellekte güvenle korunur.
-3. **Yıkıcı İşlem Koruması:** `delete_actor` veya `delete_asset` gibi işlemler Project Settings üzerinden zorunlu onaya tabi tutulabilir.
+1. **Path Sandboxing:** AI agents are restricted to declared content paths (default: `/Game`). Any attempt to modify engine or operating system files is strictly rejected.
+2. **Ephemeral Chat Lifecycle:** When Unreal Editor closes or the bridge restarts, chat transcripts and temporary prompts are wiped; credentials remain securely isolated.
+3. **Destructive Tool Protection:** Operations such as `delete_actor` and `delete_asset` require explicit human approval via Unreal Project Settings.
 
 ---
 
-## 👤 Geliştirici & Lisans
+## 👤 Author & License
 
-* **Geliştirici:** Sertan Koç ([MotionSmith](https://motionsmithai.blogspot.com/p/motionsmith-nexus.html))
-* **Web Sitesi:** [https://motionsmithai.blogspot.com/p/motionsmith-nexus.html](https://motionsmithai.blogspot.com/p/motionsmith-nexus.html)
-* **Lisans:** Bu proje [MIT Lisansı](LICENSE) kapsamında sunulmaktadır.
+* **Author:** Sertan Koc ([MotionSmith](https://motionsmithai.blogspot.com/p/motionsmith-nexus.html))
+* **Website & Guide:** [https://motionsmithai.blogspot.com/p/motionsmith-nexus.html](https://motionsmithai.blogspot.com/p/motionsmith-nexus.html)
+* **License:** Licensed under the [MIT License](LICENSE).
