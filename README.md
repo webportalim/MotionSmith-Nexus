@@ -9,11 +9,11 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-blue.svg)](https://microsoft.com/windows)
 [![Release](https://img.shields.io/badge/Release-v0.2.0-success.svg)](https://github.com/webportalim/MotionSmith-Nexus/releases)
 [![License](https://img.shields.io/badge/License-MIT-orange.svg)](LICENSE)
-[![Website](https://img.shields.io/badge/Website-MotionSmith%20Nexus-purple.svg)](https://motionsmithai.blogspot.com/p/motionsmith-nexus.html)
+[![Website](https://img.shields.io/badge/Website-MotionSmith%20Nexus-purple.svg)](https://www.motionsmithai.com/p/motionsmith-nexus.html)
 
 **MotionSmith Nexus** is an Unreal Engine 5.8 editor plugin that connects your local AI coding tools (**Codex CLI**, **Claude Code**, **Gemini / Antigravity CLI**) directly to the Unreal Editor via Model Context Protocol (MCP) — secure, human-in-the-loop, privacy-first, and zero API keys required.
 
-[Official Website & Documentation](https://motionsmithai.blogspot.com/p/motionsmith-nexus.html) • [Installation Guide](#-installation--quick-start) • [Key Features](#-key-features) • [Architecture](#-architecture)
+[Official Website & Documentation](https://www.motionsmithai.com/p/motionsmith-nexus.html) • [Installation Guide](#-installation--quick-start) • [Key Features](#-key-features) • [Architecture](#-architecture)
 
 ---
 
@@ -130,6 +130,6 @@ Once authenticated, providers are automatically detected and become available in
 
 ## 👤 Author & License
 
-* **Author:** Sertan Koc ([MotionSmith](https://motionsmithai.blogspot.com))
-* **Website & Guide:** [https://motionsmithai.blogspot.com/p/motionsmith-nexus.html](https://motionsmithai.blogspot.com/p/motionsmith-nexus.html)
+* **Author:** Sertan Koc ([MotionSmith](https://www.motionsmithai.com))
+* **Website & Guide:** [https://www.motionsmithai.com/p/motionsmith-nexus.html](https://www.motionsmithai.com/p/motionsmith-nexus.html)
 * **License:** Licensed under the [MIT License](LICENSE).
