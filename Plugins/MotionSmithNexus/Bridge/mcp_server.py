@@ -7,6 +7,7 @@ Uses only the Python standard library.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,35 @@ import urllib.request
 import urllib.error
 
 from captures import CAPTURE_TOOLS, tool_capture
+
+
+def mcp_input_schema(schema: dict) -> dict:
+    """Advertise canonical arguments without root unions rejected by Claude.
+
+    The Editor catalog retains its alias alternatives for legacy callers.
+    """
+    result = copy.deepcopy(schema)
+    required = list(result.get("required", []))
+
+    def canonical(branch):
+        for name in branch.get("required", []):
+            if name not in required:
+                required.append(name)
+        result.setdefault("properties", {}).update(copy.deepcopy(branch.get("properties", {})))
+        for part in branch.get("allOf", []):
+            canonical(part)
+        for keyword in ("anyOf", "oneOf"):
+            alternatives = branch.get(keyword, [])
+            if alternatives:
+                canonical(alternatives[0])
+
+    for keyword in ("allOf", "anyOf", "oneOf"):
+        branches = result.pop(keyword, [])
+        for branch in branches if keyword == "allOf" else branches[:1]:
+            canonical(branch)
+    if required:
+        result["required"] = required
+    return result
 
 
 def find_bridge_json(state_dir: str | Path | None = None) -> Path | None:
@@ -152,7 +182,7 @@ class NexusMCPServer:
             mcp_tools.append({
                 "name": tool["name"],
                 "description": tool.get("description", ""),
-                "inputSchema": tool.get("input_schema") or {"type": "object", "properties": {}}
+                "inputSchema": mcp_input_schema(tool.get("input_schema") or {"type": "object", "properties": {}})
             })
 
         self.send_response({"jsonrpc": "2.0", "id": request_id, "result": {"tools": mcp_tools}})

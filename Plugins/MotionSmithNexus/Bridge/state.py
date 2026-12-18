@@ -1,7 +1,7 @@
 """Shared job, connector and conversation state; provider work runs off the HTTP thread."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 import copy
 import json
@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 
-from providers import run_cli, model_catalog, validate_model, connection_details, connection_error, GEMINI_NATIVE_DISABLED
+from providers import run_cli, model_catalog, validate_model, connection_details, connection_error, gemini_mcp_authorized
 from editor_channel import EditorToolQueue
 from task_files import capture_files, finish_files, restore_files
 from captures import image_attachments
@@ -65,74 +65,165 @@ class NexusState:
         self.directory = Path(state_dir)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self.lifecycle_lock = threading.RLock()
         self.log_error = ""
-        self.editor_channel = EditorToolQueue(directory=self.directory)
+        self.editor_channel = EditorToolQueue(directory=self.directory, restore_history=False)
         self.editor_was_connected = False
         self.runner = runner
-        self.pool = ThreadPoolExecutor(max_workers=max(1, min(8, config.get("max_workers", 4))))
+        self.max_workers = max(1, min(8, config.get("max_workers", 4)))
+        self.pool = ThreadPoolExecutor(max_workers=self.max_workers)
+        self.job_futures = set()
+        self.session_end_event = threading.Event()
+        self.session_end_event.set()
+        self.closed = False
         self.timeout = max(30, min(3600, config.get("job_timeout_seconds", 900)))
         self.connectors = {}
         self.connection_cache = {}
         self.connection_lock = threading.Lock()
+        self.connection_models = {}
+        self.connection_thread = None
+        self.connection_stop = threading.Event()
+        self.connection_wakeup = threading.Event()
         self.provider_errors = {}
         self.sessions = {}
         self.jobs = {}
         self.conversations = {}
-        history_path = self.directory / "conversations.json"
-        migrate_history = not history_path.exists()
-        if history_path.exists():
-            self.conversations = json.loads(history_path.read_text(encoding="utf-8"))
-        path = self.directory / "sessions.json"
-        if path.exists():
-            self.sessions = json.loads(path.read_text(encoding="utf-8"))
-        path = self.directory / "jobs.json"
-        if path.exists():
-            self.jobs = json.loads(path.read_text(encoding="utf-8"))
-            if migrate_history:
-                for job in sorted(self.jobs.values(), key=lambda j: j["created"]):
-                    record = self._conversation(job["conversation_id"], job["workspace"], job["prompt"], job["created"])
-                    record["providers"] = list(dict.fromkeys(record["providers"] + [job["provider"]]))
-                    record["last_provider"] = job["provider"]
-                    record["transcript"] = (record["transcript"] + "You: " + job["prompt"] + "\n" +
-                        "".join("[" + job["provider"] + "] " + e["text"] + "\n" for e in job["events"]))[-60000:]
-        if migrate_history:
-            panel_path = self.directory / "panel.json"
-            if panel_path.exists():
-                try:
-                    panel = json.loads(panel_path.read_text(encoding="utf-8-sig"))
-                except (OSError, ValueError):
-                    panel = {}
-                if isinstance(panel, dict) and isinstance(panel.get("conversation_id"), str) and panel["conversation_id"]:
-                    workspace_candidate = panel.get("workspace", str(self.directory.parent.parent))
-                    if not Path(workspace_candidate).is_dir():
-                        workspace_candidate = str(self.directory.parent.parent)
-                    record = self._conversation(panel["conversation_id"], workspace_candidate, "")
-                    record["transcript"] = str(panel.get("transcript", ""))[-60000:]
-                    if isinstance(panel.get("provider_options"), dict):
-                        record["provider_options"].update(panel["provider_options"])
-                    if record["title"] == "New conversation":
-                        first = next((line[5:] for line in record["transcript"].splitlines() if line.startswith("You: ")), "")
-                        record["title"] = " ".join(first.split())[:80] or "Imported conversation"
-        for job in sorted(self.jobs.values(), key=lambda j: j["created"], reverse=True):
-            record = self.conversations.get(job["conversation_id"])
-            if record:
-                record["provider_options"].setdefault(job["provider"], {"model": job.get("model", ""), "effort": job.get("effort", "")})
-        for job in self.jobs.values():
-            if job["status"] not in TERMINAL:
-                job["interrupted_status"] = job["status"]
-                job["recovery_pending"] = True
-                job["status"] = "failed"
-                self._event(job, "error", "Bridge restarted before completion")
+        self.editor_run_id = ""
+        self.last_ended_run_id = ""
+        self.editor_session_started = 0.0
+        self.editor_allow_edits = False
+        self.ending_session = False
+        # Conversation contents never cross bridge/Editor runs, including crash restarts.
+        self._purge_session_files()
         self._persist()
         self._log("bridge_started")
+
+    def _purge_session_files(self):
+        # Keep login credentials, permissions and UI/provider preferences intact.
+        import shutil
+        for name in ("conversations.json", "jobs.json", "sessions.json", "editor-calls.json"):
+            for suffix in ("", ".tmp"):
+                (self.directory / (name + suffix)).unlink(missing_ok=True)
+        for name in ("task-backups", "gemini-sessions", "captures"):
+            path = self.directory / name
+            if path.is_symlink() or (path.exists() and getattr(path.lstat(), "st_file_attributes", 0) & 0x400):
+                raise ValueError("Session cleanup cannot cross links or junctions")
+            if path.exists():
+                shutil.rmtree(path)
+        panel = self.directory / "panel.json"
+        if panel.exists():
+            try:
+                data = json.loads(panel.read_text(encoding="utf-8-sig"))
+            except ValueError:
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            write_json(panel, {key: data[key] for key in ("workspace", "allow_edits", "provider_options") if key in data})
+        with self.editor_channel.lock:
+            self.editor_channel.calls.clear()
+            self.editor_channel._persist()
+
+    def request_session_end(self, expected_run_id=None):
+        with self.lifecycle_lock:
+            if expected_run_id and expected_run_id == self.last_ended_run_id and not self.editor_run_id:
+                return {"accepted": True, "cleared": True}
+            if expected_run_id is not None and (not expected_run_id or expected_run_id != self.editor_run_id):
+                raise PermissionError("Editor run does not own this session")
+            if self.ending_session:
+                return {"accepted": True, "cleared": False}
+            with self.lock:
+                self.ending_session = True
+                self.editor_allow_edits = False
+                self.session_end_event.clear()
+                for job in self.jobs.values():
+                    if job["status"] not in TERMINAL:
+                        job["status"] = "cancelled"
+                    # No prompt or response survives a slow provider cancellation.
+                    job.update(prompt="", context={}, events=[])
+                self.conversations.clear()
+                self.sessions.clear()
+                self.editor_channel.interrupt()
+                self.editor_channel.calls.clear()
+                self.editor_channel.editor = None
+                self.editor_channel._persist()
+                self._persist()
+                futures = set(self.job_futures)
+            self.pool.shutdown(wait=False, cancel_futures=True)
+            if all(future.done() for future in futures):
+                self._finish_session_end()
+            else:
+                def finish():
+                    _, pending = wait(futures, timeout=3)
+                    if pending:
+                        self._log("session_cleanup_waiting_for_workers", {"pending_count": len(pending)})
+                        _, pending = wait(pending, timeout=2)
+                        if pending:
+                            self._log("session_cleanup_workers_timed_out", {"stuck_count": len(pending)})
+                    self._finish_session_end()
+                threading.Thread(target=finish, daemon=True).start()
+            return {"accepted": True, "cleared": self.session_end_event.is_set()}
+
+    def _finish_session_end(self):
+        with self.lifecycle_lock:
+            with self.lock:
+                self.jobs.clear()
+                self._purge_session_files()
+                self._persist()
+                self.last_ended_run_id = self.editor_run_id
+                self.editor_run_id = ""
+                self.job_futures.clear()
+                if not self.closed:
+                    self.pool = ThreadPoolExecutor(max_workers=self.max_workers)
+                self.ending_session = False
+                self.session_end_event.set()
+            self._log("editor_session_cleared")
+
+    def end_editor_session(self, expected_run_id=None):
+        self.request_session_end(expected_run_id)
+        self.session_end_event.wait(timeout=5)
+        return {"cleared": self.session_end_event.is_set()}
+
+    def set_write_policy(self, identifier, allow_edits):
+        with self.lock:
+            if self.ending_session or not identifier or identifier != self.editor_run_id:
+                raise PermissionError("Editor run does not own this session")
+            if not isinstance(allow_edits, bool):
+                raise ValueError("allow_edits must be a boolean")
+            self.editor_allow_edits = allow_edits
+            if not allow_edits:
+                for job in self.jobs.values():
+                    if job["mode"] == "workspace-write" and job["status"] not in TERMINAL:
+                        job["status"] = "cancelled"
+                        self._event(job, "cancelled", "Allow edits was disabled")
+                with self.editor_channel.lock:
+                    for call in self.editor_channel.calls.values():
+                        if call.get("class") == "write" and not call.get("kind") and call["status"] in {"queued", "waiting_approval"}:
+                            call["status"] = "failed"
+                            call["result"] = {"success": False, "error": "Allow edits is disabled", "data": {}}
+                    self.editor_channel._persist()
+                self._persist()
+            return {"allow_edits": allow_edits}
+
+    def require_write_permission(self, identifier):
+        if self.ending_session or not identifier or identifier != self.editor_run_id or not self.editor_allow_edits:
+            raise PermissionError("Allow edits is disabled for this Editor session")
+        if not self.editor_channel.is_connected():
+            raise PermissionError("Editor is not connected")
+
+    def approve_editor(self, identifier):
+        with self.lock:
+            self.require_write_permission(self.editor_run_id)
+            return self.editor_channel.approve(identifier)
 
     def _log(self, event, job=None):
         # Lifecycle metadata only: never prompts, answers, context, tokens or raw CLI errors.
         record = {"time": datetime.now(timezone.utc).isoformat(timespec="seconds"), "event": event}
-        if job:
+        if job and isinstance(job, dict) and "id" in job:
             record.update({"job": job["id"], "provider": job["provider"], "status": job["status"]})
             if job.get("connection_error"):
                 record["reason"] = job["connection_error"]
+        elif isinstance(job, dict):
+            record.update(job)
         with self.lock:
             try:
                 path = self.directory / "bridge.log"
@@ -144,9 +235,42 @@ class NexusState:
             except OSError:
                 self.log_error = "Bridge log file is unavailable."
 
-    def log_editor_connected(self, editor_id=""):
-        self.editor_was_connected = True
-        self._log("editor_connected")
+    def begin_editor_session(self, identifier):
+        with self.lifecycle_lock:
+            if not isinstance(identifier, str) or not identifier or len(identifier) > 128:
+                raise ValueError("Invalid Editor run ID")
+            if self.ending_session:
+                raise ValueError("Editor session is ending")
+            if self.editor_run_id == identifier:
+                return {"started": True}
+            if self.editor_channel.is_connected():
+                raise ValueError("Another Editor owns this channel")
+            self.request_session_end()
+            if self.ending_session:
+                raise ValueError("Previous Editor session cleanup is pending")
+            self.editor_run_id = identifier
+            self.editor_session_started = time.monotonic()
+            return {"started": True}
+
+    def register_editor(self, identifier, catalog, allowed_paths=None):
+        with self.lifecycle_lock:
+            if self.ending_session:
+                raise ValueError("Editor session is ending")
+            if self.editor_run_id and self.editor_run_id != identifier:
+                if self.editor_channel.is_connected():
+                    raise ValueError("Another Editor owns this channel")
+                self.request_session_end()
+                if self.ending_session:
+                    raise ValueError("Previous Editor session cleanup is pending")
+            with self.lock:
+                result = self.editor_channel.register(identifier, catalog, allowed_paths)
+                if self.editor_run_id != identifier:
+                    self.editor_allow_edits = False
+                    self.editor_session_started = time.monotonic()
+                self.editor_run_id = identifier
+                self.editor_was_connected = True
+                self._log("editor_connected")
+                return result
 
     def log_tail(self, limit=50):
         limit = max(1, min(200, limit))
@@ -170,6 +294,10 @@ class NexusState:
             return {"logs": records[-limit:], "error": self.log_error}
 
     def _persist(self):
+        if self.ending_session:
+            for name in ("sessions.json", "jobs.json", "conversations.json"):
+                write_json(self.directory / name, {})
+            return
         write_json(self.directory / "sessions.json", self.sessions)
         # Bound completed history while retaining active jobs.
         with self.editor_channel.lock:
@@ -259,6 +387,9 @@ class NexusState:
 
     def submit_editor(self, tool, arguments, task_id=""):
         with self.lock:
+            descriptor = self.editor_channel.editor["tools"].get(tool) if self.editor_channel.editor else None
+            if descriptor and descriptor.get("class") == "write":
+                self.require_write_permission(self.editor_run_id)
             operation = self.editor_channel.submit(tool, arguments, task_id)
             call = self.editor_channel.calls[operation["id"]]
             if task_id in self.jobs and call["class"] == "write":
@@ -325,6 +456,9 @@ class NexusState:
             if any(j["status"] not in TERMINAL and j["mode"] == "workspace-write" for j in self.jobs.values()):
                 raise ValueError("Finish active write jobs before undoing a task")
             operation = self.editor_channel.submit_task("undo_task", identifier)
+            with self.editor_channel.lock:
+                self.editor_channel.calls[operation["id"]]["arguments"]["file_only"] = not bool(job.get("editor_session"))
+                self.editor_channel._persist()
             job["undo_call"] = operation["id"]
             self._persist()
             return operation
@@ -384,15 +518,21 @@ class NexusState:
         with self.lock:
             if self.editor_channel.undo_pending():
                 raise ValueError("Task undo is in progress")
+            if any(j["status"] not in TERMINAL or j.get("execution_finished") is False for j in self.jobs.values()):
+                raise ValueError("Stop active jobs and wait for completion before clearing conversations")
             self.conversations.clear()
-            self.jobs = {k: j for k, j in self.jobs.items() if j["status"] not in TERMINAL or j.get("recovery_pending")}
+            self.jobs.clear()
             self.sessions.clear()
+            self._purge_session_files()
             self._persist()
             return {"cleared": True}
 
     @staticmethod
-    def _session_key(conversation, workspace, provider):
-        return json.dumps([conversation, os.path.normcase(workspace), provider])
+    def _session_key(conversation, workspace, provider, mode=None):
+        parts = [conversation, os.path.normcase(workspace), provider]
+        if mode is not None:
+            parts.append(mode)
+        return json.dumps(parts)
 
     def _event(self, job, kind, text):
         job["cursor"] += 1
@@ -430,7 +570,47 @@ class NexusState:
             if changed:
                 self._persist()
 
+    def expire_editor_session(self):
+        # The sweeper calls this outside job locks; request threads never join cleanup.
+        with self.lifecycle_lock:
+            if self.editor_run_id and not self.ending_session and not self.editor_channel.is_connected():
+                editor = self.editor_channel.editor
+                seen = editor["seen"] if editor else self.editor_session_started
+                if time.monotonic() - seen >= 30:
+                    self._log("editor_session_lease_expired")
+                    self.request_session_end(self.editor_run_id)
+
+    def start_connections(self):
+        """Discover account sessions on startup, without inference or blocking HTTP."""
+        if self.connection_thread:
+            return
+
+        def probe(provider):
+            details = connection_details(provider, str(self.directory))
+            models = model_catalog(provider, refresh=True)
+            with self.connection_lock:
+                self.connection_cache[provider["id"]] = (time.monotonic(), details)
+                self.connection_models[provider["id"]] = models
+
+        def monitor():
+            native = [p for p in self.providers.values() if p["transport"] != "relay"]
+            with ThreadPoolExecutor(max_workers=max(1, len(native))) as pool:
+                while not self.connection_stop.is_set():
+                    self.connection_wakeup.clear()
+                    futures = [pool.submit(probe, p) for p in native]
+                    for future in futures:
+                        try:
+                            future.result()
+                        except Exception:
+                            self._log("provider_connection_check_failed")
+                    self.connection_wakeup.wait(30)
+
+        self.connection_thread = threading.Thread(target=monitor, daemon=True)
+        self.connection_thread.start()
+
     def descriptors(self, refresh=False):
+        if refresh and self.connection_thread:
+            self.connection_wakeup.set()
         self.expire()
         with self.lock:
             paired = {p for (p, _), t in self.connectors.items() if time.time() - t < RELAY_TTL}
@@ -448,7 +628,11 @@ class NexusState:
                 # Never hold the job lock while starting or waiting for a CLI probe.
                 with self.connection_lock:
                     cached = self.connection_cache.get(provider["id"])
-                    if refresh or not cached or time.monotonic() - cached[0] > 30:
+                    if self.connection_thread:
+                        details = cached[1] if cached else {
+                            "available": False, "installed": False, "version": "", "account_kind": "unknown",
+                            "login_hint": "", "last_error": "", "status": "Connecting..."}
+                    elif refresh or not cached or time.monotonic() - cached[0] > 30:
                         details = connection_details(provider, str(self.directory))
                         self.connection_cache[provider["id"]] = (time.monotonic(), details)
                     else:
@@ -456,15 +640,19 @@ class NexusState:
                 details = dict(details)
             if not details["last_error"]:
                 details["last_error"] = errors.get(provider["id"], "")
-            if provider["transport"] == "gemini":
-                details.update(available=False, status="Native execution disabled", last_error=GEMINI_NATIVE_DISABLED)
+            if provider["transport"] == "gemini" and details["available"] and not gemini_mcp_authorized(self.directory):
+                details.update(available=False, status="Nexus setup required",
+                               last_error="Grant this project's Nexus MCP permission in Antigravity CLI settings.")
             result.append({"id": provider["id"], "label": provider.get("label", provider["id"]),
-                           "transport": provider["transport"], "can_write": provider["transport"] in {"codex", "claude"},
+                           "transport": provider["transport"], "can_write": provider["transport"] in {"codex", "claude", "gemini"},
                            "supports_images": provider["transport"] in {"codex", "claude"},
-                           "models": model_catalog(provider, refresh=refresh), "manual_model": relay, **details})
+                           "models": (self.connection_models.get(provider["id"], []) if self.connection_thread and not relay
+                                      else model_catalog(provider, refresh=refresh)), "manual_model": relay, **details})
         return result
 
-    def submit(self, request):
+    def submit(self, request, authorized_editor=None):
+        if self.ending_session:
+            raise ValueError("Editor session is ending")
         identifiers = request.get("providers")
         prompt = request.get("prompt")
         mode = request.get("mode", "read-only")
@@ -488,6 +676,8 @@ class NexusState:
             workspace = str(workspace_path)
         except OSError:
             raise ValueError("workspace must be an existing directory")
+        if mode == "workspace-write" and not workspace_path.is_relative_to(self.directory.resolve().parent.parent):
+            raise PermissionError("Write workspace is outside the host Editor project")
         raw_context = request.get("context", {})
         if not isinstance(raw_context, dict):
             raise ValueError("Invalid context")
@@ -505,7 +695,12 @@ class NexusState:
             raise ValueError("Context budget removed image attachments; reduce context")
         self.expire()
         with self.lock:
-            active = [j for j in self.jobs.values() if j["status"] not in TERMINAL]
+            if self.ending_session:
+                raise ValueError("Editor session is ending")
+            if mode == "workspace-write" and authorized_editor is not None:
+                self.require_write_permission(authorized_editor)
+            active = [j for j in self.jobs.values() if j["status"] not in TERMINAL or
+                      (j["mode"] == "workspace-write" and j.get("execution_finished") is False)]
             if mode == "workspace-write" and self.editor_channel.undo_pending():
                 raise ValueError("Task undo is in progress")
             selections = request.get("provider_options", {})
@@ -519,12 +714,12 @@ class NexusState:
                     raise ValueError("Unknown provider: " + identifier)
                 if images and self.providers[identifier]["transport"] not in {"codex", "claude"}:
                     raise ValueError("Selected provider does not support capture images: " + identifier)
-                if self.providers[identifier]["transport"] == "gemini":
-                    raise ValueError(GEMINI_NATIVE_DISABLED)
+                if self.providers[identifier]["transport"] == "gemini" and not gemini_mcp_authorized(self.directory):
+                    raise ValueError("This project's Nexus MCP permission has not been configured for Antigravity CLI.")
                 validated[identifier] = validate_model(self.providers[identifier], selections.get(identifier, {}))
-                if mode == "workspace-write" and self.providers[identifier]["transport"] not in {"codex", "claude"}:
+                if mode == "workspace-write" and self.providers[identifier]["transport"] not in {"codex", "claude", "gemini"}:
                     raise ValueError("Only native providers support workspace-write")
-                key = self._session_key(conversation, workspace, identifier)
+                key = self._session_key(conversation, workspace, identifier, mode if self.providers[identifier]["transport"] == "gemini" else None)
                 if any(j["session_key"] == key for j in active):
                     raise ValueError("Conversation already has a running turn for " + identifier)
             if mode == "workspace-write":
@@ -551,7 +746,7 @@ class NexusState:
             for identifier in identifiers:
                 job = {
                     "id": str(uuid.uuid4()), "provider": identifier, "conversation_id": conversation,
-                    "session_key": self._session_key(conversation, workspace, identifier),
+                    "session_key": self._session_key(conversation, workspace, identifier, mode if self.providers[identifier]["transport"] == "gemini" else None),
                     "workspace": workspace, "mode": mode, "prompt": prompt.strip(), "context": context,
                     "status": "queued", "created": time.time(), "deadline": time.time() + self.timeout,
                     "events": [], "cursor": 0, "client_id": "", "state_dir": str(self.directory),
@@ -563,13 +758,14 @@ class NexusState:
             self._persist()
             for job in jobs:
                 if self.providers[job["provider"]]["transport"] != "relay":
-                    self.pool.submit(self._run, job["id"])
+                    self.job_futures = {future for future in self.job_futures if not future.done()}
+                    self.job_futures.add(self.pool.submit(self._run, job["id"]))
             return [{"id": j["id"], "provider": j["provider"]} for j in jobs]
 
     def _run(self, identifier):
         with self.lock:
-            job = self.jobs[identifier]
-            if job["status"] in TERMINAL:
+            job = self.jobs.get(identifier)
+            if job is None or job["status"] in TERMINAL:
                 return
             job["status"] = "running"
             job["execution_finished"] = False
@@ -599,6 +795,8 @@ class NexusState:
                 with self.lock:
                     job["file_snapshot"] = snapshot
                     self._persist()
+                if not snapshot["available"]:
+                    raise ValueError("Write blocked: file checkpoint failed: " + snapshot["reason"])
             if not cancelled():
                 session = self.runner(self.providers[job["provider"]], copy.deepcopy(job), session_id, emit, cancelled)
         except Exception as error:
@@ -697,13 +895,10 @@ class NexusState:
             return {"status": job["status"]}
 
     def close(self):
-        with self.lock:
-            for job in self.jobs.values():
-                if job["status"] not in TERMINAL:
-                    job["interrupted_status"] = job["status"]
-                    job["recovery_pending"] = True
-                    job["status"] = "failed"
-                    self._event(job, "error", "Bridge stopped before completion")
-            self._persist()
-            self.editor_channel.interrupt()
-        self.pool.shutdown(wait=True, cancel_futures=True)
+        self.closed = True
+        self.connection_stop.set()
+        self.connection_wakeup.set()
+        if self.connection_thread:
+            self.connection_thread.join(timeout=1)
+        self.end_editor_session()
+        self.pool.shutdown(wait=False, cancel_futures=True)

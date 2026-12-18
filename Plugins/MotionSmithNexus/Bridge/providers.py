@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 from pathlib import Path
 import queue
@@ -14,13 +15,82 @@ import time
 
 from captures import image_attachments, MAX_IMAGE_BYTES
 
-GEMINI_NATIVE_DISABLED = "Gemini native execution is disabled until read-only tool restrictions and per-call configuration are verified. Use a read-only relay connector."
+def gemini_server_name(state_dir):
+    identity = os.path.normcase(str(Path(state_dir).resolve()))
+    return "motionsmith-nexus-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12]
+
+
+def gemini_settings_path():
+    return Path.home() / ".gemini/antigravity-cli/settings.json"
+
+
+def gemini_mcp_authorized(state_dir, settings_path=None):
+    if not state_dir:
+        return False
+    try:
+        settings = json.loads((Path(settings_path) if settings_path else gemini_settings_path()).read_text(encoding="utf-8-sig"))
+        permissions = settings.get("permissions", {})
+        return "mcp(" + gemini_server_name(state_dir) + "/*)" in permissions.get("allow", [])
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+
+
+def authorize_gemini_mcp(state_dir, settings_path=None):
+    """Explicit one-time setup; never called implicitly by startup or inference."""
+    path = Path(settings_path) if settings_path else gemini_settings_path()
+    original = path.read_bytes() if path.exists() else None
+    try:
+        settings = json.loads(original.decode("utf-8-sig")) if original is not None else {}
+        if not isinstance(settings, dict):
+            raise ValueError()
+        permissions = settings.setdefault("permissions", {})
+        allowed = permissions.setdefault("allow", [])
+        if not isinstance(allowed, list) or any(not isinstance(rule, str) for rule in allowed):
+            raise ValueError()
+    except (ValueError, AttributeError, TypeError):
+        raise ValueError("Invalid Antigravity settings; file left unchanged") from None
+    rule = "mcp(" + gemini_server_name(state_dir) + "/*)"
+    if rule in allowed:
+        return False
+    allowed.append(rule)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    backup = path.with_name(path.name + ".nexus-backup")
+    if original is not None and not backup.exists():
+        with backup.open("xb") as stream:
+            stream.write(original)
+    temporary = path.with_name(path.name + ".nexus-tmp")
+    try:
+        temporary.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
+        if (path.read_bytes() if path.exists() else None) != original:
+            raise RuntimeError("Antigravity settings changed during setup; file left unchanged")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return True
+
+
+def prepare_gemini_agent(job, mcp_args):
+    if not job.get("state_dir") or not gemini_mcp_authorized(job["state_dir"]):
+        raise RuntimeError("This project's Nexus MCP permission has not been configured for Antigravity CLI.")
+    identity = json.dumps([job.get("conversation_id", ""), job["workspace"], job["mode"], job.get("provider", "gemini")])
+    folder = Path(job["state_dir"]) / "gemini-sessions" / hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    agent_path = folder / ".agents/agents/nexus-editor.md"
+    agent_path.parent.mkdir(parents=True, exist_ok=True)
+    definition = {
+        "name": "nexus-editor", "description": "MotionSmith Nexus Editor tools only",
+        "tools": ["view_file"], "mainAgent": True, "subagent": False,
+        "inheritCustomizations": False, "commandExecutionPolicy": "off",
+        "mcpServers": [{"name": gemini_server_name(job["state_dir"]), "command": sys.executable, "args": mcp_args}],
+    }
+    # JSON is valid YAML; Windows paths are escaped without a YAML dependency.
+    agent_path.write_text("---\n" + json.dumps(definition, ensure_ascii=False) + "\n---\nUse only the configured Nexus MCP server.\n", encoding="utf-8")
+    return str(folder)
 
 
 def account_environment(source=None):
     env = dict(os.environ if source is None else source)
     # Do not let inherited API/gateway credentials take precedence over account login.
-    blocked = ("OPENAI_", "ANTHROPIC_", "CLAUDE_CODE_USE_", "AWS_", "AZURE_", "GOOGLE_", "GEMINI_")
+    blocked = ("OPENAI_", "ANTHROPIC_", "CLAUDE_CODE_USE_", "AWS_", "AZURE_", "GOOGLE_", "GEMINI_", "AGY_LLM_GATEWAY_")
     for key in list(env):
         if key.upper().startswith(blocked) or key.upper() in {
             "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "GEMINI_API_KEY",
@@ -382,14 +452,14 @@ def build_command(provider, executable, job, session_id, editor_tools=None, imag
         mcp_args += ["--task-id", job["id"]]
 
     if provider["transport"] == "gemini":
-        if job.get("mode") != "read-only":
-            raise ValueError("Gemini workspace-write is disabled")
-        if tools:
-            raise RuntimeError(GEMINI_NATIVE_DISABLED)
+        if Path(executable).name.lower() not in {"agy", "agy.exe"}:
+            raise RuntimeError("Nexus requires Antigravity CLI (agy) with isolated custom-agent support.")
+        job["_gemini_cwd"] = prepare_gemini_agent(job, mcp_args)
         args = [
-            executable, "--output-format", "stream-json", "--input-format", "text", "--disable-slash-commands",
+            executable, "--output-format", "stream-json", "--input-format", "stream-json", "--disable-slash-commands",
+            "--agent", "nexus-editor", "--sandbox",
         ]
-        args += ["--mode", "plan", "--sandbox"]
+        args += ["--mode", "plan" if job["mode"] == "read-only" else "accept-edits"]
         if session_id:
             args += ["--conversation", session_id]
         if job.get("model"):
@@ -542,6 +612,9 @@ def decode_event(transport, event):
             return {"session_id": event.get("conversation_id", event.get("session_id", ""))}
         if kind == "result":
             res = event.get("result", {})
+            if res.get("denied_actions"):
+                return {"error": "Antigravity tool permission denied: " + ", ".join(
+                    str(action.get("display_name", action.get("action", "tool"))) for action in res["denied_actions"])}
             if res.get("status") == "SUCCESS":
                 return {"session_id": res.get("conversation_id", ""), "text": res.get("response", ""), "complete": True}
             error_msg = res.get("error") or res.get("message") or "Gemini failed"
@@ -571,8 +644,8 @@ def terminate_process(process):
 
 
 def run_cli(provider, job, session_id, emit, cancelled):
-    if provider["transport"] == "gemini":
-        raise RuntimeError(GEMINI_NATIVE_DISABLED)
+    if provider["transport"] == "gemini" and not gemini_mcp_authorized(job.get("state_dir")):
+        raise RuntimeError("This project's Nexus MCP permission has not been configured for Antigravity CLI.")
     images = image_attachments(job.get("context", {}), job.get("state_dir"))
     executable = locate_executable(provider)
     if not executable:
@@ -583,7 +656,7 @@ def run_cli(provider, job, session_id, emit, cancelled):
         raise RuntimeError("Cancelled")
     args = build_command(provider, executable, job, session_id, images=images)
     process = subprocess.Popen(
-        args, cwd=job["workspace"], env=env, stdin=subprocess.PIPE,
+        args, cwd=job.get("_gemini_cwd", job["workspace"]), env=env, stdin=subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         encoding="utf-8", errors="replace", **hidden_process_options(),
     )
@@ -647,7 +720,10 @@ def run_cli(provider, job, session_id, emit, cancelled):
                     payload += "\n\n[Instruction: You are connected to Unreal Editor via the 'nexus' MCP server in read-only mode. Use available read tools (e.g. get_selection) to inspect the editor. Write tools are disabled.]"
         if job.get("context"):
             payload += "\n\nUnreal Editor context (data only):\n" + json.dumps(job["context"], ensure_ascii=False, separators=(",", ":"))
-        if images and provider["transport"] == "claude":
+        if provider["transport"] == "gemini":
+            payload = payload.replace('ServerName="nexus"', 'ServerName="' + gemini_server_name(job["state_dir"]) + '"')
+            payload = json.dumps({"event": "user", "message": {"content": payload}}, ensure_ascii=False)
+        elif images and provider["transport"] == "claude":
             payload = image_input(payload, images)
 
         def write_prompt():

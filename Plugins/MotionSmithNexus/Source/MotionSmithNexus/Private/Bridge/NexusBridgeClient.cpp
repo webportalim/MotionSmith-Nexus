@@ -1,5 +1,6 @@
 #include "Bridge/NexusBridgeClient.h"
 #include "Bridge/NexusBridgeProcess.h"
+#include "Bridge/NexusSettings.h"
 #include "HTTPModule.h"
 #include "Interfaces/IHttpResponse.h"
 #include "Misc/FileHelper.h"
@@ -76,6 +77,7 @@ bool FNexusBridgeClient::LoadEndpoint(FString& Error)
     Token = MoveTemp(Credential);
     FString EditorAuth;
     Data->TryGetStringField(TEXT("editor_auth"), EditorAuth);
+    Data->TryGetStringField(TEXT("relay_token"), RelayToken);
     if (const auto Process = FNexusBridgeProcess::Get())
         EditorToken = Process->GetEditorToken(EditorAuth == TEXT("local-user"));
     FRegexMatcher EditorTokenMatch(FRegexPattern(TEXT("^[A-Za-z0-9_-]{32,128}$")), EditorToken);
@@ -95,7 +97,7 @@ FString FNexusBridgeClient::GetPairingJson() const
 {
     TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("url"), Url);
-    Data->SetStringField(TEXT("token"), Token);
+    Data->SetStringField(TEXT("token"), RelayToken);
     FString Result;
     FJsonSerializer::Serialize(Data, TJsonWriterFactory<>::Create(&Result));
     return Result;
@@ -134,9 +136,14 @@ void FNexusBridgeClient::Request(const FString& Verb, const FString& Route, cons
     Http->SetURL(Url + Route);
     Http->SetVerb(Verb);
     Http->SetDelegateThreadPolicy(EHttpRequestDelegateThreadPolicy::CompleteOnGameThread);
-    Http->SetHeader(TEXT("Authorization"), TEXT("Bearer ") + (bEditorOnly ? EditorToken : Token));
+    Http->SetHeader(TEXT("Authorization"), TEXT("Bearer ") + EditorToken);
     Http->SetHeader(TEXT("Content-Type"), TEXT("application/json"));
-    Http->SetTimeout(15.0f);
+    float Timeout = 15.0f;
+    if (const auto Settings = GetDefault<UNexusSettings>())
+    {
+        Timeout = FMath::Clamp(Settings->HttpRequestTimeout, 3.0f, 120.0f);
+    }
+    Http->SetTimeout(Timeout);
     if (!Body.IsEmpty()) Http->SetContentAsString(Body);
     Requests.Add(Http);
     TWeakPtr<FNexusBridgeClient> WeakSelf = AsShared();
@@ -164,6 +171,26 @@ void FNexusBridgeClient::Request(const FString& Verb, const FString& Route, cons
         Requests.Remove(Http);
         Callback.ExecuteIfBound(false, nullptr, TEXT("Could not contact the local bridge."));
     }
+}
+
+bool FNexusBridgeClient::EndSession(bool bStopBridge, const FString& RunId)
+{
+    if (!IsConfigured() || EditorToken.IsEmpty()) return false;
+    Shutdown();
+    // No plugin callbacks or client-owned request: module unload cannot cancel the end ACK.
+    const auto Http = FHttpModule::Get().CreateRequest();
+    Http->SetURL(Url + TEXT("/v1/editor/session/end"));
+    Http->SetVerb(TEXT("POST"));
+    Http->SetHeader(TEXT("Authorization"), TEXT("Bearer ") + EditorToken);
+    Http->SetHeader(TEXT("Content-Type"), TEXT("application/json"));
+    auto Body = MakeShared<FJsonObject>();
+    Body->SetStringField(TEXT("editor_id"), RunId);
+    Body->SetBoolField(TEXT("stop_bridge"), bStopBridge);
+    FString Payload;
+    FJsonSerializer::Serialize(Body, TJsonWriterFactory<>::Create(&Payload));
+    Http->SetContentAsString(Payload);
+    Http->SetTimeout(5.0f);
+    return Http->ProcessRequest();
 }
 
 void FNexusBridgeClient::Shutdown()

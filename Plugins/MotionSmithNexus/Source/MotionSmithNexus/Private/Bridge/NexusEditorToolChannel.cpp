@@ -12,7 +12,8 @@ void FNexusEditorToolChannel::Start()
     if (!bStopped) return;
     bStopped = false;
     Bridge = MakeShared<FNexusBridgeClient>();
-    EditorId = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphens);
+    const auto Process = FNexusBridgeProcess::Get();
+    EditorId = Process ? Process->GetEditorRunId() : FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphens);
     Ticker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateSP(this, &FNexusEditorToolChannel::Tick), 0.5f);
 }
 
@@ -128,7 +129,16 @@ void FNexusEditorToolChannel::PollCall()
             else if (Kind == TEXT("describe_task") && !TaskId.IsEmpty())
                 Complete.Execute(FNexusToolResult::Ok(FNexusEditorToolExecutor::Get().DescribeTask(TaskId)));
             else if (Kind == TEXT("undo_task") && !TaskId.IsEmpty())
-                Complete.Execute(FNexusEditorToolExecutor::Get().UndoTask(TaskId));
+            {
+                bool bFileOnly = false;
+                if (bArgumentsOk) (*Arguments)->TryGetBoolField(TEXT("file_only"), bFileOnly);
+                const auto Description = FNexusEditorToolExecutor::Get().DescribeTask(TaskId);
+                FString Reason;
+                Description->TryGetStringField(TEXT("reason"), Reason);
+                Complete.Execute(bFileOnly && Reason == TEXT("unknown task")
+                    ? FNexusToolResult::Ok(nullptr, TEXT("File-only task; no Editor transactions."))
+                    : FNexusEditorToolExecutor::Get().UndoTask(TaskId));
+            }
             else if (!Kind.IsEmpty() && Kind != TEXT("preview"))
                 Complete.Execute(FNexusToolResult::Fail(TEXT("Unknown Editor call kind.")));
             else if (!bArgumentsOk || !Tool)

@@ -1,5 +1,6 @@
 #include "Widgets/SNexusPanel.h"
 #include "Bridge/NexusBridgeProcess.h"
+#include "Bridge/NexusSettings.h"
 #include "Widgets/Layout/SGridPanel.h"
 #include "Editor/NexusEditorContext.h"
 #include "Widgets/Input/SButton.h"
@@ -65,7 +66,7 @@ namespace NexusVisual
         if (!P || P->bAvailable) return FString();
         if (P->Transport == TEXT("relay") || P->AccountKind == TEXT("relay"))
         {
-            return TEXT("eklenti eşleşmedi");
+            return TEXT("bağlantı çevrimdışı");
         }
         if (!P->bInstalled)
         {
@@ -101,7 +102,14 @@ namespace NexusVisual
 
 namespace NexusContext
 {
-    constexpr int32 BudgetBytes = 32 * 1024;
+    static int32 GetBudgetBytes()
+    {
+        if (const auto Settings = GetDefault<UNexusSettings>())
+        {
+            return FMath::Clamp(Settings->ContextBudgetKB, 4, 128) * 1024;
+        }
+        return 32 * 1024;
+    }
 
     static int32 Size(const TSharedRef<FJsonObject>& Context)
     {
@@ -112,6 +120,7 @@ namespace NexusContext
 
     static void Trim(const TSharedRef<FJsonObject>& Context)
     {
+        const int32 BudgetBytes = GetBudgetBytes();
         const int32 OriginalBytes = Size(Context);
         if (OriginalBytes <= BudgetBytes) return;
         Context->RemoveField(TEXT("_context_budget"));
@@ -231,6 +240,7 @@ void SNexusPanel::Construct(const FArguments&)
     if (FFileHelper::LoadFileToString(Saved, *FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("MotionSmithNexus/panel.json"))) &&
         FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Saved), Previous) && Previous.IsValid())
     {
+        Previous->TryGetBoolField(TEXT("allow_edits"), bAllowWrites);
         FString SavedWorkspace;
         if (Previous->TryGetStringField(TEXT("workspace"), SavedWorkspace) && !SavedWorkspace.IsEmpty())
         {
@@ -318,7 +328,7 @@ void SNexusPanel::Construct(const FArguments&)
                         {
                             if (!P) return;
                             if (!P->bAvailable) { if (Selected) ProviderBox->SetSelectedItem(Selected); else ProviderBox->ClearSelection(); return; }
-                            Selected = P; bAllowWrites = false; RebuildModels(); RebuildAgents();
+                            Selected = P; RebuildModels(); RebuildAgents();
                         })
                         [ SNew(STextBlock).Font(Font(10, true)).ColorAndOpacity(Text)
                             .Text_Lambda([this]() { return FText::FromString(Selected ? Selected->Label : TEXT("Select agent")); }) ] ] ]
@@ -414,6 +424,8 @@ void SNexusPanel::Construct(const FArguments&)
                                         bAllowWrites = P->bAllowWrites && Selected && Selected->bAvailable && Selected->bCanWrite;
                                         bIncludeContext = P->bIncludeContext;
                                         bIncludeErrors = P->bIncludeErrors;
+                                        SaveConversation();
+                                        SyncWritePolicy(FNexusResponse());
                                         InvalidateContextPreview();
                                     })
                                     [
@@ -466,13 +478,13 @@ void SNexusPanel::Construct(const FArguments&)
                                     [ SNew(STextBlock).Text(FText::FromString(TEXT("Editor errors"))).Font(Font(9)).ColorAndOpacity(Muted) ] ]
                                 + SWrapBox::Slot().Padding(0, 0, 12, 6)
                                 [ SNew(SCheckBox).IsEnabled_Lambda([this]() { return bBridgeOnline && Selected && Selected->bAvailable && Selected->bCanWrite && Turns.IsEmpty() && !bSubmitting; })
-                                    .IsChecked_Lambda([this]() { return bAllowWrites ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-                                    .OnCheckStateChanged_Lambda([this](ECheckBoxState S) { bAllowWrites = S == ECheckBoxState::Checked; })
+                                    .IsChecked_Lambda([this]() { return bAllowWrites && Selected && Selected->bCanWrite ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+                                    .OnCheckStateChanged_Lambda([this](ECheckBoxState S) { bAllowWrites = S == ECheckBoxState::Checked; SaveConversation(); SyncWritePolicy(FNexusResponse()); })
                                     .ToolTipText_Lambda([this]() { return FText::FromString(Selected && Selected->Transport == TEXT("claude")
                                         ? TEXT("Editor changes require approval. File editing is disabled.")
                                         : TEXT("Can edit workspace files. Editor changes require approval.")); })
                                     [ SNew(STextBlock).Text(FText::FromString(TEXT("Allow edits"))).Font(Font(9))
-                                        .ColorAndOpacity_Lambda([this]() { return bAllowWrites ? Gold : Muted; }) ] ]
+                                        .ColorAndOpacity_Lambda([this]() { return bAllowWrites && Selected && Selected->bCanWrite ? Gold : Muted; }) ] ]
                                 + SWrapBox::Slot().Padding(0, 0, 0, 6)[ DetailButton(TEXT("Preview context"), TEXT("Context")) ] ]
                             + SVerticalBox::Slot().AutoHeight().Padding(0, 4, 0, 0)
                             [ SNew(SHorizontalBox)
@@ -538,14 +550,10 @@ void SNexusPanel::Construct(const FArguments&)
                                         [ SAssignNew(WorkspaceBox, SEditableTextBox).Style(&ComposerStyle).Text(FText::FromString(Workspace))
                                             .IsEnabled_Lambda([this]() { return Turns.IsEmpty() && !bSubmitting && !bHistoryBusy; })
                                             .OnTextChanged_Lambda([this](const FText& T) { Workspace = T.ToString(); InvalidateContextPreview(); }) ]
-                                        + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8)
+                                        + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 12)
                                         [ SNew(SButton).ButtonStyle(&QuietButtonStyle).Text(FText::FromString(TEXT("Refresh connections")))
                                             .IsEnabled_Lambda([this]() { return bBridgeOnline && !bSubmitting && !bRefreshing; })
                                             .OnClicked_Lambda([this]() { Refresh(); return FReply::Handled(); }) ]
-                                        + SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 12)
-                                        [ SNew(SButton).ButtonStyle(&QuietButtonStyle).Text(FText::FromString(TEXT("Copy browser pairing")))
-                                            .IsEnabled_Lambda([this]() { return bBridgeOnline && Bridge->IsConfigured(); })
-                                            .OnClicked_Lambda([this]() { FPlatformApplicationMisc::ClipboardCopy(*Bridge->GetPairingJson()); return FReply::Handled(); }) ]
                                         + SVerticalBox::Slot().AutoHeight()[ SAssignNew(ConnectionList, SVerticalBox) ] ]
                                     + SVerticalBox::Slot().AutoHeight()
                                     [ SNew(SVerticalBox).Visibility_Lambda([this]() { return DetailsPage == TEXT("Activity") ? EVisibility::Visible : EVisibility::Collapsed; })
@@ -593,6 +601,7 @@ void SNexusPanel::Shutdown()
     }
     TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("workspace"), Workspace);
+    Data->SetBoolField(TEXT("allow_edits"), bAllowWrites);
     TSharedRef<FJsonObject> Options = MakeShared<FJsonObject>();
     for (const auto& Pair : ModelChoices)
     {
@@ -609,12 +618,29 @@ void SNexusPanel::Shutdown()
     FFileHelper::SaveStringToFile(Source, *FPaths::Combine(Directory, TEXT("panel.json")), FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
 }
 
+void SNexusPanel::SyncWritePolicy(FNexusResponse Callback)
+{
+    const auto Process = FNexusBridgeProcess::Get();
+    if (!Process || !bBridgeOnline)
+    {
+        Callback.ExecuteIfBound(false, nullptr, TEXT("Editor session is not connected."));
+        return;
+    }
+    auto Policy = MakeShared<FJsonObject>();
+    Policy->SetStringField(TEXT("editor_id"), Process->GetEditorRunId());
+    Policy->SetBoolField(TEXT("allow_edits"), bAllowWrites);
+    Bridge->Post(TEXT("/v1/editor/session/permissions"), Policy, FNexusResponse::CreateSPLambda(this,
+        [this, Callback](bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error)
+        {
+            if (!bOk) Status = TEXT("Write permission update failed: ") + Error;
+            Callback.ExecuteIfBound(bOk, Data, Error);
+        }));
+}
+
 void SNexusPanel::SaveConversation()
 {
     TSharedRef<FJsonObject> Data = MakeShared<FJsonObject>();
-    Data->SetStringField(TEXT("conversation_id"), Conversation);
-    Data->SetStringField(TEXT("transcript"), Log);
-    Data->SetStringField(TEXT("title"), ConversationTitle);
+    Data->SetBoolField(TEXT("allow_edits"), bAllowWrites);
     Data->SetStringField(TEXT("workspace"), Workspace);
     TSharedRef<FJsonObject> Options = MakeShared<FJsonObject>();
     for (const auto& Pair : ModelChoices)
@@ -625,17 +651,6 @@ void SNexusPanel::SaveConversation()
         Options->SetObjectField(Pair.Key, Entry);
     }
     Data->SetObjectField(TEXT("provider_options"), Options);
-    TArray<TSharedPtr<FJsonValue>> Jobs;
-    for (const auto& Pair : Turns)
-    {
-        TSharedRef<FJsonObject> Job = MakeShared<FJsonObject>();
-        Job->SetStringField(TEXT("id"), Pair.Key);
-        Job->SetStringField(TEXT("provider"), Pair.Value.Provider);
-        Job->SetNumberField(TEXT("cursor"), Pair.Value.Cursor);
-        Job->SetBoolField(TEXT("writing"), Pair.Value.bWriting);
-        Jobs.Add(MakeShared<FJsonValueObject>(Job));
-    }
-    Data->SetArrayField(TEXT("jobs"), Jobs);
     FString Source;
     FJsonSerializer::Serialize(Data, TJsonWriterFactory<>::Create(&Source));
     const FString Directory = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("MotionSmithNexus"));
@@ -654,7 +669,7 @@ void SNexusPanel::Append(const FString& Text)
     SaveConversation();
 }
 
-void SNexusPanel::Refresh()
+void SNexusPanel::Refresh(bool bForce)
 {
     if (bRefreshing) return;
     if (const auto Process = FNexusBridgeProcess::Get())
@@ -667,9 +682,29 @@ void SNexusPanel::Refresh()
     }
     FString Error;
     if (!Bridge->LoadEndpoint(Error)) { MarkDisconnected(Error); return; }
+    const FString CurrentPairing = Bridge->GetPairingJson();
+    if (!SessionPairing.IsEmpty() && SessionPairing != CurrentPairing)
+    {
+        // A replacement bridge has purged the old run; discard its in-memory UI too.
+        Bridge->Shutdown();
+        Turns.Empty();
+        bSubmitting = bHistoryBusy = bTaskActionBusy = bTaskQueryBusy = bUndoPolling = false;
+        bCaptureBusy = bCapturePolling = bRecoveryBusy = bRecoveryActionBusy = bApprovalsBusy = bDiagnosticsBusy = false;
+        UndoCall.Empty(); UndoCard.Reset(); SubmittedPrompt.Empty();
+        CaptureCall.Empty(); CaptureConversation.Empty(); CaptureThumbnails.Empty();
+        RecoveryItems.Empty(); RecoverySignature.Empty(); PendingApprovals.Empty();
+        if (RecoveryContainer) RecoveryContainer->ClearChildren();
+        if (ApprovalContainer) ApprovalContainer->ClearChildren();
+        History.Empty();
+        if (HistoryBox) HistoryBox->RefreshOptions();
+        bBridgeOnline = false;
+        NewConversation();
+    }
+    SessionPairing = CurrentPairing;
     bRefreshing = true;
-    Status = TEXT("Checking CLI versions and account logins...");
-    Bridge->Get(TEXT("/v1/providers?refresh=1"), FNexusResponse::CreateSP(this, &SNexusPanel::OnProviders));
+    NextProviderRefresh = FPlatformTime::Seconds() + 5;
+    if (bForce) Status = TEXT("Connecting available agents...");
+    Bridge->Get(bForce ? TEXT("/v1/providers?refresh=1") : TEXT("/v1/providers"), FNexusResponse::CreateSP(this, &SNexusPanel::OnProviders));
 }
 
 void SNexusPanel::OnProviders(bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error)
@@ -677,10 +712,18 @@ void SNexusPanel::OnProviders(bool bOk, const TSharedPtr<FJsonObject>& Data, con
     bRefreshing = false;
     if (!bOk) { MarkDisconnected(Error); return; }
     const FString Previous = Selected ? Selected->Id : FString();
-    const bool bPrevAllowWrites = bAllowWrites;
-    Providers.Empty(); Selected.Reset();
+    const bool bWasOnline = bBridgeOnline;
     const TArray<TSharedPtr<FJsonValue>>* Values;
     if (!Data->TryGetArrayField(TEXT("providers"), Values)) { MarkDisconnected(TEXT("Invalid provider response")); return; }
+    const auto Snapshot = MakeShared<FJsonValueArray>(*Values);
+    // Keep existing widgets, focus and scroll position when a heartbeat changes nothing.
+    if (bWasOnline && LastProviderSnapshot.IsValid() && FJsonValue::CompareEqual(*LastProviderSnapshot, *Snapshot))
+    {
+        Status = TEXT("Connected | CLI account sessions");
+        return;
+    }
+    LastProviderSnapshot = Snapshot;
+    Providers.Empty(); Selected.Reset();
     for (const auto& Value : *Values)
     {
         const TSharedPtr<FJsonObject> Entry = Value->AsObject();
@@ -727,16 +770,19 @@ void SNexusPanel::OnProviders(bool bOk, const TSharedPtr<FJsonObject>& Data, con
     ProviderBox->RefreshOptions();
     if (Selected) ProviderBox->SetSelectedItem(Selected);
     else ProviderBox->ClearSelection();
-    bAllowWrites = bPrevAllowWrites && Selected && Selected->bCanWrite;
     RebuildAgents();
-    RebuildTranscript();
+    if (!bWasOnline) RebuildTranscript();
     RebuildModels();
     bBridgeOnline = true;
+    if (!bWasOnline) SyncWritePolicy(FNexusResponse());
     RebuildConnections();
-    Status = TEXT("Connected | account sessions and browser relays");
+    Status = TEXT("Connected | CLI account sessions");
     bTransportErrorShown = false;
-    SaveConversation();
-    LoadHistory();
+    if (!bWasOnline)
+    {
+        SaveConversation();
+        LoadHistory();
+    }
     RefreshDiagnostics();
 }
 
@@ -776,6 +822,8 @@ FReply SNexusPanel::Send(bool bBroadcast)
     }
     Body->SetObjectField(TEXT("provider_options"), Options);
     bSubmittingWrites = !bBroadcast && bAllowWrites && Selected && Selected->bCanWrite;
+    if (const auto Process = FNexusBridgeProcess::Get())
+        Body->SetStringField(TEXT("editor_id"), Process->GetEditorRunId());
     Body->SetStringField(TEXT("mode"), bSubmittingWrites ? TEXT("workspace-write") : TEXT("read-only"));
     if (bIncludeContext || bIncludeErrors || !ContextAttachments.IsEmpty())
     {
@@ -789,7 +837,15 @@ FReply SNexusPanel::Send(bool bBroadcast)
     InvalidateContextPreview();
     ContextBudgetStatus = SubmittedBudgetStatus;
     Append(TEXT("You: ") + Prompt);
-    Bridge->Post(TEXT("/v1/jobs"), Body, FNexusResponse::CreateSP(this, &SNexusPanel::OnSubmitted));
+    if (bSubmittingWrites)
+        SyncWritePolicy(FNexusResponse::CreateSPLambda(this,
+            [this, Body](bool bOk, const TSharedPtr<FJsonObject>& Data, const FString& Error)
+            {
+                if (!bOk) { OnSubmitted(false, Data, Error); return; }
+                Bridge->Post(TEXT("/v1/jobs"), Body, FNexusResponse::CreateSP(this, &SNexusPanel::OnSubmitted));
+            }));
+    else
+        Bridge->Post(TEXT("/v1/jobs"), Body, FNexusResponse::CreateSP(this, &SNexusPanel::OnSubmitted));
     return FReply::Handled();
 }
 
@@ -835,6 +891,9 @@ EActiveTimerReturnType SNexusPanel::Poll(double, float)
     PollRecovery();
     PollTasks();
     PollCapture();
+    if (bBridgeOnline && !bRefreshing && !bSubmitting && !bHistoryBusy && Turns.IsEmpty() &&
+        !bTaskActionBusy && !bCaptureBusy && FPlatformTime::Seconds() >= NextProviderRefresh)
+        Refresh(false);
     TArray<FString> Ids;
     Turns.GetKeys(Ids);
     for (const FString& Id : Ids)
@@ -1128,6 +1187,7 @@ void SNexusPanel::RebuildApprovals()
 
 void SNexusPanel::ApproveCall(const FString& Id)
 {
+    if (!bAllowWrites) { Status = TEXT("Allow edits is disabled."); return; }
     auto Body = MakeShared<FJsonObject>();
     Bridge->Post(FString::Printf(TEXT("/v1/editor/calls/%s/approve"), *Id), Body,
         FNexusResponse::CreateSPLambda(this, [this](bool bOk, const TSharedPtr<FJsonObject>&, const FString& Error)
@@ -1618,7 +1678,6 @@ void SNexusPanel::OpenConversation(TSharedPtr<FNexusConversation> Item)
                     Turn.Cursor = static_cast<int32>(Cursor);
                     if (!Id.IsEmpty()) Turns.Add(Id, Turn);
                 }
-            bAllowWrites = false;
             ContextAttachments.Empty();
             RebuildContextChips();
             InvalidateContextPreview();
@@ -1780,7 +1839,7 @@ void SNexusPanel::RebuildModels()
                     { const FString E = EffortChoices.FindRef(Provider->Id); return FText::FromString(E.IsEmpty() ? TEXT("Default effort") : E); }) ] ] ]
         + SWrapBox::Slot().Padding(0, 0, 0, 4).VAlign(VAlign_Center)
         [ SNew(STextBlock).Font(Font(8)).ColorAndOpacity(Muted)
-            .Text_Lambda([this]() { return FText::FromString(bAllowWrites ? TEXT("EDIT MODE") : TEXT("READ ONLY")); }) ] ];
+            .Text_Lambda([this]() { return FText::FromString(bAllowWrites && Selected && Selected->bCanWrite ? TEXT("EDIT MODE") : TEXT("READ ONLY")); }) ] ];
     if (Provider->bManualModel)
         ModelControls->AddSlot().AutoHeight().Padding(0, 4, 0, 0)
         [ SNew(SEditableTextBox).Style(&ComposerStyle).HintText(FText::FromString(TEXT("Model name in the connected app")))
@@ -1808,7 +1867,6 @@ FReply SNexusPanel::ToggleBridge()
             Bridge->Reset();
             bBridgeOnline = false;
             bRefreshing = false;
-            bAllowWrites = false;
             Status = TEXT("Bridge off");
         }
         else Status = TEXT("Bridge starting...");
@@ -2241,6 +2299,33 @@ void SNexusPanel::RebuildTranscript()
 void SNexusPanel::InitializePresets()
 {
     Presets.Reset();
+    if (const auto Plugin = IPluginManager::Get().FindPlugin(TEXT("MotionSmithNexus")))
+    {
+        FString Source;
+        TArray<TSharedPtr<FJsonValue>> Values;
+        if (FFileHelper::LoadFileToString(Source, *FPaths::Combine(Plugin->GetBaseDir(), TEXT("Config/presets.json"))) &&
+            FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Source), Values) && Values.Num() > 0 && Values.Num() <= 64)
+        {
+            TArray<TSharedPtr<FNexusPreset>> Loaded;
+            bool bValid = true;
+            for (const auto& Value : Values)
+            {
+                const auto Entry = Value->AsObject();
+                auto Preset = MakeShared<FNexusPreset>();
+                if (!Entry || !Entry->TryGetStringField(TEXT("name"), Preset->Name) || Preset->Name.TrimStartAndEnd().IsEmpty() ||
+                    !Entry->TryGetStringField(TEXT("role"), Preset->Role) ||
+                    !Entry->TryGetStringField(TEXT("description"), Preset->Description) ||
+                    !Entry->TryGetStringField(TEXT("prompt_template"), Preset->PromptTemplate) || Preset->PromptTemplate.TrimStartAndEnd().IsEmpty() ||
+                    !Entry->TryGetBoolField(TEXT("allow_writes"), Preset->bAllowWrites) ||
+                    !Entry->TryGetBoolField(TEXT("include_context"), Preset->bIncludeContext) ||
+                    !Entry->TryGetBoolField(TEXT("include_errors"), Preset->bIncludeErrors))
+                { bValid = false; break; }
+                Loaded.Add(Preset);
+            }
+            if (bValid) { Presets = MoveTemp(Loaded); return; }
+        }
+        UE_LOG(LogTemp, Warning, TEXT("MotionSmith Nexus: invalid or missing Config/presets.json; using built-in presets."));
+    }
 
     auto AddPreset = [this](const FString& Name, const FString& Role, const FString& Desc, const FString& Prompt, bool bWrite, bool bCtx, bool bErr)
     {

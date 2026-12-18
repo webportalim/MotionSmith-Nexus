@@ -36,6 +36,8 @@ void FNexusBridgeProcess::Start()
 {
     if (!bStopped) return;
     NexusProcess = AsShared();
+    EditorRunId = FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphens);
+    bSessionStarted = false;
     bStopped = false;
     bFailed = false;
     Attempts = 0;
@@ -90,31 +92,36 @@ void FNexusBridgeProcess::Stop()
 {
     bStopped = true;
     FTSTicker::RemoveTicker(Ticker);
-    if (Bridge && Bridge->IsConfigured())
+    const bool bOwnedChild = Child.IsValid();
+    if (Bridge) Bridge->EndSession(bOwnedChild, EditorRunId);
+    if (bOwnedChild)
     {
-        Bridge->Post(TEXT("/v1/shutdown"), MakeShared<FJsonObject>(), FNexusResponse());
+        // The owned bridge exits after its asynchronous cleanup (or Editor lease expiry).
+        FPlatformProcess::CloseProc(Child);
+        Child.Reset();
     }
     if (Bridge) Bridge->Shutdown();
-    CloseChild();
-    DeleteStaleBridgeJson();
     NexusProcess.Reset();
 }
 
 void FNexusBridgeProcess::Restart()
 {
-    if (Bridge && Bridge->IsConfigured())
+    const bool bOwnedChild = Child.IsValid();
+    if (Bridge) Bridge->EndSession(bOwnedChild, EditorRunId);
+    if (bOwnedChild)
     {
-        Bridge->Post(TEXT("/v1/shutdown"), MakeShared<FJsonObject>(), FNexusResponse());
+        // The owned bridge exits after its asynchronous cleanup (or Editor lease expiry).
+        FPlatformProcess::CloseProc(Child);
+        Child.Reset();
     }
-    if (Bridge) Bridge->Shutdown();
+    if (Bridge) Bridge->Reset();
     Bridge = MakeShared<FNexusBridgeClient>();
     bBusy = false;
-    CloseChild();
-    DeleteStaleBridgeJson();
+    bSessionStarted = false;
     bFailed = false;
     bReplacing = false;
     Attempts = 0;
-    NextCheck = 0;
+    NextCheck = FPlatformTime::Seconds() + 1;
     Status = TEXT("Bridge yeniden başlatılıyor...");
 }
 
@@ -131,28 +138,20 @@ void FNexusBridgeProcess::SetEnabled(bool bEnabled)
         Status = TEXT("Bridge starting...");
         return;
     }
+    bSessionStarted = false;
     bUserPaused = true;
     Status = TEXT("BRIDGE OFF");
     bBusy = false;
-    if (Bridge && Bridge->IsConfigured())
+    const bool bOwnedChild = Child.IsValid();
+    if (Bridge) Bridge->EndSession(bOwnedChild, EditorRunId);
+    if (bOwnedChild)
     {
-        Bridge->Shutdown();
-        bSwitching = true;
-        Bridge->Post(TEXT("/v1/shutdown"), MakeShared<FJsonObject>(), FNexusResponse::CreateSPLambda(this,
-            [this](bool, const TSharedPtr<FJsonObject>&, const FString&)
-            {
-                CloseChild();
-                Bridge->Reset();
-                DeleteStaleBridgeJson();
-                bSwitching = false;
-            }));
+        // The owned bridge exits after its asynchronous cleanup (or Editor lease expiry).
+        FPlatformProcess::CloseProc(Child);
+        Child.Reset();
     }
-    else
-    {
-        CloseChild();
-        if (Bridge) Bridge->Reset();
-        DeleteStaleBridgeJson();
-    }
+    if (Bridge) Bridge->Reset();
+
 }
 
 void FNexusBridgeProcess::Launch()
@@ -225,6 +224,7 @@ void FNexusBridgeProcess::Launch()
         NextCheck = FPlatformTime::Seconds() + 2;
         return;
     }
+    bSessionStarted = false;
     LaunchTime = FPlatformTime::Seconds();
     NextCheck = LaunchTime + 1;
     Status = TEXT("Bridge starting...");
@@ -337,26 +337,38 @@ bool FNexusBridgeProcess::Tick(float)
             }
             if (bStale && !bReplacing)
             {
+                if (!Child.IsValid())
+                {
+                    Status = TEXT("Reused bridge is outdated; restart its launcher.");
+                    NextCheck = FPlatformTime::Seconds() + 3;
+                    return;
+                }
                 if (!bManualStart && !GetDefault<UNexusSettings>()->bAutoStartBridge)
                 {
                     Status = TEXT("Bridge kodu güncel değil; otomatik başlatma kapalı. Manuel bridge'i yeniden başlatın.");
                     NextCheck = FPlatformTime::Seconds() + 3;
                     return;
                 }
-                bReplacing = true;
+                Restart();
+                return;
+            }
+            bReplacing = false;
+            if (!bSessionStarted)
+            {
                 bBusy = true;
-                Bridge->Post(TEXT("/v1/shutdown"), MakeShared<FJsonObject>(), FNexusResponse::CreateSPLambda(this,
-                    [this](bool bStoppedOld, const TSharedPtr<FJsonObject>&, const FString&)
+                auto Session = MakeShared<FJsonObject>();
+                Session->SetStringField(TEXT("editor_id"), EditorRunId);
+                Bridge->Post(TEXT("/v1/editor/session/begin"), Session, FNexusResponse::CreateSPLambda(this,
+                    [this](bool bStarted, const TSharedPtr<FJsonObject>&, const FString& Error)
                     {
                         bBusy = false;
-                        CloseChild();
-                        DeleteStaleBridgeJson();
-                        Bridge->Reset();
+                        if (bStopped || bUserPaused) return;
+                        bSessionStarted = bStarted;
+                        Status = bStarted ? TEXT("BRIDGE ONLINE") : Error;
                         NextCheck = FPlatformTime::Seconds() + 1;
                     }));
                 return;
             }
-            bReplacing = false;
             Status = TEXT("BRIDGE ONLINE");
             NextCheck = FPlatformTime::Seconds() + 3;
         }));

@@ -88,7 +88,19 @@ class NexusServer(ThreadingHTTPServer):
         if self.editor_token == token:
             self.server_close()
             raise ValueError("Editor and client credentials must differ")
+        self.relay_token = secrets.token_urlsafe(32)
         self.start_time = time.time()
+        self.stop_requested = False
+        self.stop_when_idle = False
+
+    def stop_after_cleanup(self):
+        if self.stop_requested:
+            return
+        self.stop_requested = True
+        def finish():
+            self.state.session_end_event.wait()
+            self.shutdown()
+        threading.Thread(target=finish, daemon=True).start()
 
 
 class NexusHandler(BaseHTTPRequestHandler):
@@ -98,6 +110,15 @@ class NexusHandler(BaseHTTPRequestHandler):
         pass  # Never log pairing tokens, prompts or provider output.
 
     def _send(self, status, value):
+        # Drain a bounded rejected POST before closing: otherwise Windows can reset
+        # the connection while a valid client is still sending its request body.
+        if status in {401, 403} and self.command == "POST" and not getattr(self, "_body_received", False):
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if 0 < size <= MAX_BODY and not self.headers.get("Transfer-Encoding"):
+                    self.rfile.read(size)
+            except (OSError, ValueError):
+                pass
         data = json.dumps(value, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -108,6 +129,7 @@ class NexusHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _authorized(self):
+        self._body_received = False
         self.connection.settimeout(10)
         expected_host = f"127.0.0.1:{self.server.server_port}"
         if self.headers.get("Host") != expected_host:
@@ -120,15 +142,22 @@ class NexusHandler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "")
         is_editor = secrets.compare_digest(auth.encode("utf-8"), ("Bearer " + self.server.editor_token).encode("utf-8"))
         is_client = secrets.compare_digest(auth.encode("utf-8"), ("Bearer " + self.server.token).encode("utf-8"))
-        if not is_editor and not is_client:
+        is_relay = secrets.compare_digest(auth.encode("utf-8"), ("Bearer " + self.server.relay_token).encode("utf-8"))
+        if not is_editor and not is_client and not is_relay:
             self._send(401, {"error": "Pairing required"})
             return False
         path = urlsplit(self.path).path
+        self.is_editor = is_editor
+        if is_relay and not ((self.command == "GET" and path in {"/v1/health", "/v1/providers"}) or
+                             (self.command == "POST" and path in {"/v1/connectors/heartbeat", "/v1/connectors/claim", "/v1/connectors/reply"})):
+            self._send(403, {"error": "Relay credential cannot access this endpoint"})
+            return False
         editor_only = self.command == "POST" and (path in {
-            "/v1/shutdown", "/v1/editor/catalog", "/v1/editor/poll", "/v1/editor/reply",
+            "/v1/shutdown", "/v1/editor/session/begin", "/v1/editor/session/end", "/v1/editor/session/permissions", "/v1/editor/catalog", "/v1/editor/poll", "/v1/editor/reply",
         } or (path.startswith("/v1/editor/calls/") and path.endswith(("/approve", "/reject"))) or
             (path.startswith("/v1/tasks/") and path.endswith("/undo")) or
             (path.startswith("/v1/recovery/") and path.endswith(("/rerun", "/dismiss"))))
+        editor_only = editor_only or path in {"/v1/logs", "/v1/recovery", "/v1/editor/approvals", "/v1/conversations"} or path.startswith("/v1/conversations/")
         if editor_only and not is_editor:
             self._send(403, {"error": "Editor authorization required"})
             return False
@@ -183,7 +212,9 @@ class NexusHandler(BaseHTTPRequestHandler):
                 raise ValueError("Invalid request size")
             if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
                 raise ValueError("JSON content required")
-            body = json.loads(self.rfile.read(size).decode("utf-8"))
+            payload = self.rfile.read(size)
+            self._body_received = True
+            body = json.loads(payload.decode("utf-8"))
             if not isinstance(body, dict):
                 raise ValueError("JSON object required")
             path = urlsplit(self.path).path
@@ -192,22 +223,34 @@ class NexusHandler(BaseHTTPRequestHandler):
                 self._send(200, {"stopping": True})
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
-            if path == "/v1/jobs":
-                result = {"jobs": state.submit(body)}
+            if path == "/v1/editor/session/begin":
+                if self.server.stop_requested:
+                    raise ValueError("Bridge shutdown is pending")
+                result = state.begin_editor_session(body.get("editor_id"))
+            elif path == "/v1/editor/session/end":
+                result = state.request_session_end(body.get("editor_id", ""))
+                if body.get("stop_bridge") is True and self.server.stop_when_idle:
+                    self.server.stop_after_cleanup()
+            elif path == "/v1/editor/session/permissions":
+                result = state.set_write_policy(body.get("editor_id"), body.get("allow_edits"))
+            elif path == "/v1/jobs":
+                if body.get("mode", "read-only") == "workspace-write" and not self.is_editor:
+                    self._send(403, {"error": "Native writes require Editor authorization and Allow edits"})
+                    return
+                result = {"jobs": state.submit(body, authorized_editor=body.get("editor_id") or "")}
             elif path == "/v1/captures/read":
                 result = read_capture(state.directory, body.get("path"))
             elif path.startswith("/v1/recovery/") and path.endswith(("/rerun", "/dismiss")):
                 result = state.resolve_recovery(unquote(path.split("/")[3]), rerun=path.endswith("/rerun"))
             elif path == "/v1/editor/catalog":
-                result = state.editor_channel.register(body.get("editor_id"), body.get("catalog"), body.get("allowed_paths"))
-                state.log_editor_connected(body.get("editor_id"))
+                result = state.register_editor(body.get("editor_id"), body.get("catalog"), body.get("allowed_paths"))
             elif path == "/v1/editor/poll":
                 result = state.editor_channel.poll(body.get("editor_id"))
             elif path == "/v1/editor/calls":
                 result = state.submit_editor(body.get("tool"), body.get("arguments", {}), body.get("task_id", ""))
             elif path.startswith("/v1/editor/calls/") and path.endswith("/approve"):
                 call_id = unquote(path.split("/")[4])
-                result = state.editor_channel.approve(call_id)
+                result = state.approve_editor(call_id)
             elif path.startswith("/v1/editor/calls/") and path.endswith("/reject"):
                 call_id = unquote(path.split("/")[4])
                 result = state.editor_channel.reject(call_id, body.get("reason"))
@@ -235,6 +278,8 @@ class NexusHandler(BaseHTTPRequestHandler):
                 self._send(404, {"error": "Unknown endpoint"})
                 return
             self._send(200, result)
+        except PermissionError as error:
+            self._send(403, {"error": str(error)})
         except KeyError:
             self._send(404, {"error": "Unknown tool call" if path.startswith("/v1/editor/") else "Unknown conversation" if path.startswith("/v1/conversations") else "Unknown job"})
         except (ValueError, TypeError) as error:
@@ -296,9 +341,10 @@ def serve(args, directory):
     state = NexusState(config, directory)
     token = secrets.token_urlsafe(32)
     server = NexusServer(("127.0.0.1", args.port), state, token, editor_token)
+    server.stop_when_idle = editor_auth == "memory"
     endpoint_path = directory / "bridge.json"
     endpoint = {"protocol_version": 1, "auth_version": 2, "editor_auth": editor_auth,
-                "url": f"http://127.0.0.1:{server.server_port}", "token": token}
+                "url": f"http://127.0.0.1:{server.server_port}", "token": token, "relay_token": server.relay_token}
     endpoint["editor_signature"] = pairing_signature(endpoint, editor_token)
     write_json(endpoint_path, endpoint)
     stopped = threading.Event()
@@ -306,8 +352,13 @@ def serve(args, directory):
     def sweep():
         while not stopped.wait(1):
             state.expire()
+            state.expire_editor_session()
+            if server.stop_when_idle and not state.editor_run_id and (state.last_ended_run_id or time.time() - server.start_time >= 30):
+                server.stop_after_cleanup()
+                return
 
     threading.Thread(target=sweep, daemon=True).start()
+    state.start_connections()
     print(f"Nexus bridge ready. Pairing file: {endpoint_path}", flush=True)
     try:
         server.serve_forever(poll_interval=0.5)

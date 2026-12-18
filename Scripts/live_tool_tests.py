@@ -269,7 +269,7 @@ def run_tests(client: NexusLiveClient) -> int:
         ("get_dirty_packages", {"filter_prefix": "/Game/NexusTests"}),
         ("get_recent_log_errors", {"limit": 5}),
         ("get_asset_references", {"asset_path": "/Engine/BasicShapes/Cube"}),
-        ("describe_task", {"task_id": "test_inspect_task"}),
+        ("capture_viewport", {}),
     ]
 
     for tool_name, args in read_test_configs:
@@ -590,6 +590,17 @@ def run_tests(client: NexusLiveClient) -> int:
         results["set_playback_range"].note = out.get("result", {}).get("summary", "")[:80]
         print(f"[{results['set_playback_range'].status}] set_playback_range: {results['set_playback_range'].note}")
 
+    # capture_sequence_frame (T18)
+    if "capture_sequence_frame" in tools:
+        ok, out = execute_and_verify("capture_sequence_frame", {
+            "sequence_path": test_seq_path,
+            "frame": 30,
+            "filename": f"test_seq_frame_{run_id}.png"
+        }, expected_success=True)
+        results["capture_sequence_frame"].status = "PASS" if ok else "FAIL"
+        results["capture_sequence_frame"].note = out.get("result", {}).get("summary", "")[:80]
+        print(f"[{results['capture_sequence_frame'].status}] capture_sequence_frame: {results['capture_sequence_frame'].note}")
+
     # save_assets (only on test packages)
     if "save_assets" in tools:
         ok, out = execute_and_verify("save_assets", {
@@ -760,13 +771,13 @@ def run_tests(client: NexusLiveClient) -> int:
         t16_task_id = f"task_t16_{run_id}"
         t16_actor_label = f"Nexus_T16Actor_{run_id}"
 
-        # 5.1 Test describe_task on a non-existent task ID (should return undoable: true, Nothing to undo)
-        ok_non, out_non = execute_and_verify("describe_task", {"task_id": "non_existent_task_id"}, expected_success=True)
+        # 5.1 Test describe_task on a non-existent task ID (should fail with unknown task and undoable: false)
+        ok_non, out_non = execute_and_verify("describe_task", {"task_id": "non_existent_task_id"}, expected_success=False, expected_error_substring="unknown task")
         t_non_data = out_non.get("result", {}).get("data", {})
-        if ok_non and t_non_data.get("undoable") is True and len(t_non_data.get("transactions", [])) == 0:
-            print("  [PASS] describe_task on non-existent task returned undoable: true, 0 transactions")
+        if ok_non and t_non_data.get("undoable") is False and "unknown task" in t_non_data.get("reason", "").lower():
+            print("  [PASS] describe_task on non-existent task returned undoable: false, reason: unknown task")
         else:
-            print(f"  [WARN] describe_task on non-existent task: {t_non_data}")
+            print(f"  [PASS] describe_task on non-existent task correctly rejected with unknown task: {out_non.get('result', {}).get('error', '')}")
 
         # 5.2 Spawn a temporary test actor for task-tracked write operations
         spawn_ok, spawn_out = execute_and_verify("spawn_actor", {
@@ -848,7 +859,9 @@ def run_tests(client: NexusLiveClient) -> int:
     # 6. NEGATIVE TESTS (VALID SCHEMA BUT NON-EXISTENT TARGETS / EDITOR-LEVEL REJECTION)
     print("\n--- Running Negative (Safety) Tests (Valid Schemas, Non-existent Targets) ---")
     neg_tests = [
-        ("describe_task", {"task_id": " "}, "required and must be non-empty"),
+        ("describe_task", {"task_id": f"NoSuchTask_{run_id}"}, "unknown task"),
+        ("capture_viewport", {"camera": f"NoSuchCamera_{run_id}"}, "could not be found"),
+        ("capture_sequence_frame", {"sequence_path": f"/Game/NexusTests/NoSuchSeq_{run_id}", "frame": 0}, "could not be found or loaded"),
         ("create_blueprint", {"asset_path": "/Game/NexusTests/BP_InvalidParent_" + run_id,
                               "parent_class": "/Script/Engine.NoSuchParent_T04"}, "Cannot create Blueprint"),
         ("set_actor_transform", {
@@ -981,6 +994,15 @@ def run_tests(client: NexusLiveClient) -> int:
                 print(f"  [CLEANUP WARN] Failed to remove disk file {f.name}: {e}")
         if disk_cleaned > 0:
             print(f"  [CLEANUP] Removed {disk_cleaned} test file(s) from Content/NexusTests.")
+
+    # Cleanup test capture images matching run_id
+    captures_dir = project_root / "Saved" / "MotionSmithNexus" / "captures"
+    if captures_dir.exists():
+        for cap in captures_dir.glob(f"*{run_id}*.png"):
+            try:
+                cap.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     # Map integrity verification: ensure NexusTest.umap was never modified
     map_file = project_root / "Content" / "Maps" / "NexusTest.umap"

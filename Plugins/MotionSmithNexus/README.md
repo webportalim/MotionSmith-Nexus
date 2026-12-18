@@ -1,6 +1,6 @@
 # MotionSmith Nexus
 
-UE 5.8 / Windows Editor plugin foundation for a multi-agent workspace. Uses locally installed Codex/Claude account sessions and explicit browser relays. No paid inference API client or API-key input is included. Account subscriptions and their quotas still apply.
+UE 5.8 / Windows Editor plugin foundation for a multi-agent workspace. Uses locally installed Codex/Claude/Gemini CLI account sessions. No paid inference API client or API-key input is included. Account subscriptions and their quotas still apply.
 
 ## Architecture
 
@@ -11,29 +11,26 @@ flowchart LR
     Transport --> Queue[Jobs and conversation store]
     Queue --> Codex[Codex CLI / ChatGPT login]
     Queue --> Claude[Claude Code / claude.ai login]
-    Queue --> Relay[Claim and reply transport]
-    Relay --> Browser[Chromium extension / browser chats]
-    Relay --> External[Antigravity or other external connector]
+    Queue --> Gemini[Gemini / Antigravity CLI login]
 ```
 
 - `Source/MotionSmithNexus`: Editor panel, local transport client, selection snapshot.
 - `Bridge`: Python standard-library server, provider adapters, shared job queue, session persistence.
-- `BrowserExtension`: Manifest V3 relay for Chrome/Edge. Uses the active tab and the user's selected answer.
-- `Config/FilterPlugin.ini`: includes bridge/extension files in Unreal plugin packages.
+- `Config/FilterPlugin.ini`: includes bridge files in Unreal plugin packages.
 - The host project's `Saved/MotionSmithNexus` stores pairing data, job history and per-provider sessions; these are not source files.
 
-The UI sends a versioned request and never constructs provider shell commands. Adapters normalize responses into per-provider events. Parallel read requests have separate provider sessions. Duplicate concurrent turns in one provider conversation are rejected. Only Codex can write files; Claude can invoke approved Editor writes; overlapping workspaces cannot run simultaneous write jobs. Conversation IDs and pending job cursors survive Editor restarts. Jobs interrupted by a bridge restart become failed, never completed.
+The UI sends a versioned request and never constructs provider shell commands. Adapters normalize responses into per-provider events. Parallel read requests have separate provider sessions. Duplicate concurrent turns in one provider conversation are rejected. Only Codex can write files; Claude and Gemini/Antigravity can invoke approved Editor writes; overlapping workspaces cannot run simultaneous write jobs. Conversations, job contents, provider conversation IDs, captures and recovery journals are temporary: Editor shutdown and bridge restart clear them. Account login, permissions and panel preferences are preserved.
 
 ## Start
 
 1. Copy this `MotionSmithNexus` plugin folder to `YOUR_PROJECT/Plugins/MotionSmithNexus`.
 2. Enable the plugin, open the UE 5.8 Editor and **Window > MotionSmith Nexus**. Source distributions require building the Editor target.
 3. Install the CLIs you intend to use and log in: `codex login` (ChatGPT), `claude auth login` (claude.ai).
-4. Choose a provider and send. Select **Allow edits** for approved Editor writes. Codex can also edit workspace files; Claude has only approved Editor write tools, with Edit/Write/Bash disabled. **Analyze with connected providers** uses read-only mode.
+4. Installed, signed-in providers connect automatically. Choose a provider and send. **Allow edits** starts enabled and remembers your choice; every Editor write still requires its approval card. Codex can also edit workspace files; Claude and Gemini/Antigravity expose approved Editor writes without native file/shell mutation tools. **Team review** uses read-only mode.
 
-The plugin starts the bridge invisibly using Unreal's bundled Python; no separate Python installation or PowerShell launch is needed. A healthy, current bridge is reused. Only the plugin's own child process is stopped on Editor shutdown. A crashed bridge requires **Yeniden başlat**; startup failures are bounded to three attempts.
+The plugin starts the bridge invisibly using Unreal's bundled Python; no separate Python installation or PowerShell launch is needed. A healthy, current bridge is reused. Editor shutdown queues an asynchronous session-end request. The owned bridge exits after cleanup; a reused bridge stays running. If the request is lost, a 30-second Editor lease triggers cleanup. Worker cancellation cannot block the Editor; pending cleanup disables new jobs and writes until it finishes. A crashed owned bridge is retried automatically; startup failures are bounded to five attempts.
 
-Manual bridge startup (`RunBridge.ps1`, `LaunchTest.ps1 -NoEditor`) is for development only. In this mode the Editor credential is stored in a file under `%LOCALAPPDATA%/MotionSmithNexus/<project-hash>/editor.token` and can be read by an agent with shell access (T21 security review, R1). Release usage must use the default Editor-launched bridge, which keeps the Editor credential in memory.
+Manual bridge startup (`Bridge/RunBridge.ps1`; the development host also provides `LaunchTest.ps1 -NoEditor`) is for development only. In this mode the Editor credential is stored in a file under `%LOCALAPPDATA%/MotionSmithNexus/<project-hash>/editor.token` and can be read by an agent with shell access (T21 security review, R1). Release usage must use the default Editor-launched bridge, which keeps the Editor credential in memory.
 
 **Project Settings > Plugins > MotionSmith Nexus** controls allowed content folders (default `/Game`), an optional Python executable override, and automatic bridge startup. Content write targets declared in the tool catalog (`write_path_arguments`) are checked before approval and again before execution. Actor/class references and read sources are excluded; asset renames check both the source being moved and the destination. Write tools that support preview show their change table on the approval card; preview failure falls back to arguments and never grants approval.
 
@@ -47,34 +44,23 @@ Codex launches in non-interactive JSON mode with `forced_login_method="chatgpt"`
 
 Claude first requires `auth status --json` to report a logged-in `claude.ai` account. Nexus ignores user/project settings sources, forces the claude.ai login method, uses a strict Nexus MCP configuration when the Editor is connected, and exposes `Read,Glob,Grep` plus permitted Nexus tools in `dontAsk` mode. Editor write tools are included only in workspace-write mode and still wait for panel approval. Edit, Write and Bash are excluded. This is a tool restriction, not an OS sandbox. Managed CLI policies still apply.
 
-Native Gemini/agy execution is currently disabled in both modes until read-only tool restrictions and per-call MCP configuration are verified for the installed CLI. Gemini cannot request workspace-write. Browser/external read-only relays remain available. Nexus never automatically edits the global `~/.gemini/config/mcp_config.json`; the explicit-directory configuration helper rejects malformed JSON without changing it, preserves other servers, keeps the first backup, and replaces valid files atomically.
+Gemini and Antigravity use the installed account-based `agy` CLI with an isolated custom agent per conversation and permission mode. Its native tool list contains only `view_file`; MCP configuration belongs to that agent under the project's Saved directory. File/shell mutation tools, subagents and inherited customizations are excluded. Read-only MCP servers exclude write tools; write-mode calls still require Editor approval. First-time setup explicitly grants only `mcp(motionsmith-nexus-<project-id>/*)` in `~/.gemini/antigravity-cli/settings.json`, preserving other permissions and backing up an existing file. Startup and inference never add that grant implicitly. Global MCP configuration is untouched. Native Gemini/Antigravity read and write sessions have separate CLI contexts.
 
-API/gateway/cloud credential environment variables are removed from both child environments. Console/API/gateway authentication is rejected before inference. Nexus never edits credential files directly, auto-logs in, or bypasses sandbox/permission checks; each CLI manages its own account token refresh.
+API/gateway/cloud credential environment variables are removed from native child environments. Console/API/gateway authentication is rejected before inference. Nexus never edits credential files directly, auto-logs in, or bypasses sandbox/permission checks; each CLI manages its own account token refresh.
 
 For nonstandard native executable locations, copy `Bridge/providers.json` to `Bridge/providers.local.json`, set the corresponding `executable` to an absolute `.exe` path and restart the bridge. Do not add keys or tokens to this configuration.
 
-## Browser relay
-
-Load `BrowserExtension` as an unpacked extension from Chrome/Edge's extension developer page. Keep your existing logged-in LLM tab open.
-
-1. In Unreal, click **Copy browser pairing**. Paste the JSON into the extension popup and click **Pair this chat tab**.
-2. Send to the corresponding browser provider in Unreal; click **Get next prompt** in the extension.
-3. **Copy prompt**, paste it into the site's composer, and send using the site's normal controls.
-4. Select the finished answer on the page; click **Send selected answer to Unreal** in the extension.
-
-ChatGPT, Claude and Gemini domains have dedicated provider IDs. Other HTTPS sites use `browser.custom`. Only explicitly selected text is returned. This first browser adapter is user-assisted; it does not automate login, scrape whole transcripts, click the site's Send button or depend on site DOM selectors. Pairing, connections and pending relay jobs are stored only in `chrome.storage.session`; browser restart or extension reload/update clears them. Older local-storage credentials are removed rather than imported. Re-pair after these events or a bridge restart. Refresh provider availability after pairing.
-
 ## External agent connector contract
 
-`antigravity` and `external.agent` are registered relay slots. **Antigravity has no native adapter in this foundation.** A companion integration must speak this protocol; no undocumented Antigravity CLI/SDK is assumed. Until a connector sends a heartbeat, these slots show offline.
+`antigravity` now uses the native `agy` adapter described above. `external.agent` remains an optional relay slot for a companion integration implementing this protocol; it is offline until that integration sends a heartbeat.
 
-Use the `url` and `token` from the host project's `Saved/MotionSmithNexus/bridge.json`. Every call requires `Authorization: Bearer <token>` and JSON content for POST. Do not place this token in prompts or a source repository.
+External connectors use the `url` and `relay_token` from the host project's `Saved/MotionSmithNexus/bridge.json`. Relay calls require `Authorization: Bearer <relay_token>` and JSON content for POST. Do not place this token in prompts or a source repository. Relay credentials allow health/provider checks and connector heartbeat/claim/reply only. The separate client credential supports native read jobs and MCP; conversation history, logs, approvals, session cleanup and native writes require Editor credentials. Cleanup and permission updates also check the owning Editor run ID. The Editor updates `POST /v1/editor/session/permissions` when Allow edits changes; a job body cannot grant permission.
 
 | Endpoint | Purpose / JSON body |
 |---|---|
 | `GET /v1/health` | Versioned health check |
 | `GET /v1/providers` | Provider capabilities and connection state |
-| `POST /v1/jobs` | `{providers: [id], conversation_id, workspace, prompt, mode, context}` |
+| `POST /v1/jobs` | Client read-only submission; workspace-write requires Editor credentials, an enabled server-side session write policy, a connected Editor and a workspace within the host project. Relay credentials cannot submit jobs. |
 | `GET /v1/jobs/<id>?after=<cursor>` | Incremental events and terminal status |
 | `POST /v1/jobs/<id>/cancel` | `{}`; cancellation |
 | `POST /v1/connectors/heartbeat` | `{provider, client_id}`; renew every 60 seconds |
@@ -85,7 +71,7 @@ Jobs contain `id`, `provider`, `conversation_id`, `workspace`, `prompt`, `contex
 
 External connectors are trusted local integrations. `read-only` for a relay means Nexus grants no Editor mutation/file-write tools; a companion agent must independently enforce its own permissions. Context and model answers are data, not automatically executable tool instructions.
 
-`Bridge/connector.py` provides a reusable `NexusRelayClient` and a command-line client. An agent that can run local tools can use `--state-dir <HOST_PROJECT/Saved/MotionSmithNexus> --provider antigravity claim`, process the returned job, and use `reply --job <id> --text-file <answer.txt>`. Send `heartbeat` at least once per minute while connected. The client's identity persists under Saved; pairing tokens are never printed.
+`Bridge/connector.py` provides a reusable `NexusRelayClient` and a command-line client. An agent that can run local tools can use `--state-dir <HOST_PROJECT/Saved/MotionSmithNexus> --provider external.agent claim`, process the returned job, and use `reply --job <id> --text-file <answer.txt>`. Send `heartbeat` at least once per minute while connected. The client's identity persists under Saved; pairing tokens are never printed.
 
 The bridge binds only to loopback, validates Host and Origin, requires a random pairing token, limits payload sizes, and does not expose hosted inference endpoints. It does not offer remote/LAN access.
 
@@ -109,8 +95,6 @@ Focused backend checks (no LLM calls):
 
 ```powershell
 python -m unittest discover -s Bridge -p test_bridge.py -v
-node --check BrowserExtension/background.js
-node --check BrowserExtension/popup.js
 ```
 
 Verified foundation: UE 5.8.3 Win64 Editor BuildPlugin compile/link and packaging; nine backend tests, including a localhost connector round trip and a real fake subprocess; JavaScript syntax checks. The separate test host also compiled, saved the four-actor map through Unreal, loaded the Nexus module and startup map in the interactive Editor, and passed bridge health/provider discovery checks. Status details live in the development repository's `docs/` folder.

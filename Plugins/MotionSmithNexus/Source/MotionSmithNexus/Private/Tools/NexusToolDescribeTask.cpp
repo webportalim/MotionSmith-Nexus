@@ -35,5 +35,16 @@ FNexusToolResult FNexusToolDescribeTask::Execute(const TSharedPtr<FJsonObject>& 
     TaskId = TaskId.TrimStartAndEnd();
 
     TSharedRef<FJsonObject> TaskData = FNexusEditorToolExecutor::Get().DescribeTask(TaskId);
+    bool bUndoable = true;
+    TaskData->TryGetBoolField(TEXT("undoable"), bUndoable);
+    FString Reason;
+    TaskData->TryGetStringField(TEXT("reason"), Reason);
+    if (!bUndoable && Reason.Equals(TEXT("unknown task"), ESearchCase::IgnoreCase))
+    {
+        FNexusToolResult FailResult = FNexusToolResult::Fail(FString::Printf(TEXT("Unknown task '%s'."), *TaskId));
+        FailResult.Data = TaskData;
+        return FailResult;
+    }
+
     return FNexusToolResult::Ok(TaskData, FString::Printf(TEXT("Described task '%s'."), *TaskId));
 }

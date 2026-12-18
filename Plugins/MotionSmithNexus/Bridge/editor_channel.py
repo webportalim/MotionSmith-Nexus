@@ -9,13 +9,13 @@ import uuid
 
 
 class EditorToolQueue:
-    def __init__(self, clock=time.monotonic, directory=None):
+    def __init__(self, clock=time.monotonic, directory=None, restore_history=True):
         self.lock = threading.RLock()
         self.clock = clock
         self.editor = None
         self.calls = {}
         self.journal = Path(directory) / "editor-calls.json" if directory is not None else None
-        if self.journal and self.journal.exists():
+        if restore_history and self.journal and self.journal.exists():
             self.calls = json.loads(self.journal.read_text(encoding="utf-8"))
             self.interrupt()
 
@@ -269,7 +269,7 @@ class EditorToolQueue:
                                 continue
                             call["status"] = "running"
                             self._persist()
-                            return {"call": {k: copy.deepcopy(call[k]) for k in ("id", "kind", "task_id", "lease")}}
+                            return {"call": {k: copy.deepcopy(call[k]) for k in ("id", "kind", "task_id", "lease", "arguments")}}
                         descriptor = self.editor["tools"].get(call["tool"])
                         if not descriptor or descriptor["class"] not in {"read", "write"}:
                             call["status"] = "failed"
@@ -334,7 +334,10 @@ class EditorToolQueue:
         descriptor = self.editor["tools"].get(tool)
         if not descriptor:
             raise ValueError("Tool is no longer registered")
-        for key in descriptor.get("write_path_arguments", ["sequence_path", "destination_path", "blueprint_path", "packages"]):
+        keys = set(descriptor.get("write_path_arguments", ["sequence_path", "destination_path", "blueprint_path", "packages"]))
+        if tool in {"create_blueprint", "compile_blueprint", "add_blueprint_variable", "add_blueprint_function_call"}:
+            keys.update(("asset_path", "blueprint_path"))
+        for key in keys:
             if key not in arguments:
                 continue
             value = arguments[key]

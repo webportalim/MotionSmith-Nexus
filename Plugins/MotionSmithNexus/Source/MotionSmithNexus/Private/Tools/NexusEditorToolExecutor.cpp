@@ -1,4 +1,5 @@
 #include "Tools/NexusEditorToolExecutor.h"
+#include "Bridge/NexusSettings.h"
 #include "Tools/NexusToolGetSelection.h"
 #include "Tools/NexusToolListLevelActors.h"
 #include "Tools/NexusToolGetActorProperties.h"
@@ -39,6 +40,8 @@
 #include "Tools/NexusToolDeleteActor.h"
 #include "Tools/NexusToolDeleteAsset.h"
 #include "Tools/NexusToolDescribeTask.h"
+#include "Tools/NexusToolCaptureViewport.h"
+#include "Tools/NexusToolCaptureSequenceFrame.h"
 #include "Editor.h"
 #include "ScopedTransaction.h"
 #include "Editor/Transactor.h"
@@ -115,6 +118,10 @@ void FNexusEditorToolExecutor::RegisterDefaultTools()
 
     // Task Inspection (T16)
     RegisterTool(MakeShared<FNexusToolDescribeTask>());
+
+    // Visual Context (T18)
+    RegisterTool(MakeShared<FNexusToolCaptureViewport>());
+    RegisterTool(MakeShared<FNexusToolCaptureSequenceFrame>());
 }
 
 void FNexusEditorToolExecutor::RegisterTool(const TSharedRef<INexusEditorTool>& Tool)
@@ -202,6 +209,30 @@ FNexusToolResult FNexusEditorToolExecutor::ExecuteToolDirect(
     if (ToolClass == ENexusToolClass::Read)
     {
         return Tool->Execute(Arguments);
+    }
+
+    // Revalidate against current Editor policy before any backup or transaction.
+    if (!Arguments.IsValid()) return FNexusToolResult::Fail(TEXT("Missing arguments."));
+    for (const FString& Key : Tool->GetWritePathArguments())
+    {
+        const auto Value = Arguments->TryGetField(Key);
+        if (!Value) continue;
+        TArray<TSharedPtr<FJsonValue>> Paths;
+        if (Value->Type == EJson::Array) Paths = Value->AsArray();
+        else Paths.Add(Value);
+        for (const auto& PathValue : Paths)
+        {
+            FString Path;
+            if (!PathValue.IsValid() || !PathValue->TryGetString(Path) || Path.Contains(TEXT("..")) || Path.Contains(TEXT("\\")))
+                return FNexusToolResult::Fail(TEXT("Invalid content write path."));
+            bool bAllowed = false;
+            for (FString Root : GetDefault<UNexusSettings>()->AllowedContentPaths)
+            {
+                Root.RemoveFromEnd(TEXT("/"));
+                if (Path == Root || Path.StartsWith(Root + TEXT("/"), ESearchCase::CaseSensitive)) { bAllowed = true; break; }
+            }
+            if (!bAllowed) return FNexusToolResult::Fail(TEXT("Content path is outside the allowed project paths."));
+        }
     }
 
     if (ToolName == TEXT("save_assets") && !TaskId.IsEmpty())
@@ -374,13 +405,23 @@ TSharedRef<FJsonObject> FNexusEditorToolExecutor::DescribeTask(const FString& Ta
     TArray<TSharedPtr<FJsonValue>> TxArray;
     TArray<TSharedPtr<FJsonValue>> SavedPkgsArray;
 
-    if (!FoundRecord || (FoundRecord->Transactions.IsEmpty() && FoundRecord->SavedPackageBackups.IsEmpty()))
+    if (!FoundRecord)
+    {
+        Result->SetArrayField(TEXT("transactions"), TxArray);
+        Result->SetBoolField(TEXT("undoable"), false);
+        Result->SetStringField(TEXT("reason"), TEXT("unknown task"));
+        Result->SetArrayField(TEXT("saved_packages"), SavedPkgsArray);
+        Result->SetBoolField(TEXT("undone"), false);
+        return Result;
+    }
+
+    if (FoundRecord->Transactions.IsEmpty() && FoundRecord->SavedPackageBackups.IsEmpty())
     {
         Result->SetArrayField(TEXT("transactions"), TxArray);
         Result->SetBoolField(TEXT("undoable"), true);
         Result->SetStringField(TEXT("reason"), TEXT("Nothing to undo."));
         Result->SetArrayField(TEXT("saved_packages"), SavedPkgsArray);
-        Result->SetBoolField(TEXT("undone"), FoundRecord ? FoundRecord->bUndone : false);
+        Result->SetBoolField(TEXT("undone"), FoundRecord->bUndone);
         return Result;
     }
 
@@ -471,7 +512,12 @@ FNexusToolResult FNexusEditorToolExecutor::UndoTask(const FString& TaskId)
     FScopeLock Lock(&TasksLock);
     FNexusTaskRecord* FoundRecord = TaskRecords.Find(TaskId);
 
-    if (!FoundRecord || (FoundRecord->Transactions.IsEmpty() && FoundRecord->SavedPackageBackups.IsEmpty()))
+    if (!FoundRecord)
+    {
+        return FNexusToolResult::Fail(FString::Printf(TEXT("Unknown task '%s'."), *TaskId));
+    }
+
+    if (FoundRecord->Transactions.IsEmpty() && FoundRecord->SavedPackageBackups.IsEmpty())
     {
         return FNexusToolResult::Ok(nullptr, TEXT("Nothing to undo."));
     }

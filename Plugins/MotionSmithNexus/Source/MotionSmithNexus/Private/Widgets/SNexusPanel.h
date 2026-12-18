@@ -90,9 +90,10 @@ public:
     virtual FReply OnDrop(const FGeometry&, const FDragDropEvent&) override;
 
 private:
-    void Refresh();
+    void Refresh(bool bForce = true);
     void Append(const FString& Text);
     void SaveConversation();
+    void SyncWritePolicy(FNexusResponse Callback);
     void BuildVisualStyle();
     void RebuildAgents();
     void RebuildTranscript();
@@ -138,6 +139,7 @@ private:
     void InitializePresets();
 
     TSharedPtr<FNexusBridgeClient> Bridge;
+    TSharedPtr<FJsonValue> LastProviderSnapshot;
     TArray<TSharedPtr<FNexusProvider>> Providers;
     TSharedPtr<FNexusProvider> Selected;
     TSharedPtr<SComboBox<TSharedPtr<FNexusProvider>>> ProviderBox;
@@ -165,6 +167,7 @@ private:
     FString ConversationTitle = TEXT("New conversation");
     bool bHistoryBusy = false;
     bool bRefreshing = false;
+    double NextProviderRefresh = 0;
     bool bDiagnosticsBusy = false;
     bool bIncludeErrors = false;
     TSharedPtr<SMultiLineEditableTextBox> DiagnosticsBox;
@@ -192,11 +195,12 @@ private:
     double NextTaskPoll = 0;
     int32 TaskPollIndex = 0;
     FString Workspace;
+    FString SessionPairing;
     FString Conversation;
     FString Log;
     FString Status = TEXT("Disconnected");
     bool bIncludeContext = true;
-    bool bAllowWrites = false;
+    bool bAllowWrites = true;
     bool bSubmitting = false;
     bool bTransportErrorShown = false;
     bool bShutdown = false;

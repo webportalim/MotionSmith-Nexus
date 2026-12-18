@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import struct
+import sys
 import uuid
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHandler
@@ -41,7 +46,7 @@ class NexusRelayClient:
             raise ValueError("Invalid pairing credential")
         data = json.dumps(body).encode("utf-8")
         request = Request(endpoint["url"] + route, data=data, method="POST", headers={
-            "Authorization": "Bearer " + endpoint["token"], "Content-Type": "application/json",
+            "Authorization": "Bearer " + endpoint["relay_token"], "Content-Type": "application/json",
         })
         # Do not route a local pairing token through a system HTTP proxy.
         with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=10) as response:

@@ -1,0 +1,3 @@
+0fa61371c620f134c42a0129c2d6da1ba76519eeb9198659359e7371f1e44f46  MotionSmithNexus-0.2.0-UE5.9-Win64.zip
+82d65add30d6399ec6b74317ce84e39c5f80b4d48074f756574fd704044dac3e  MotionSmithNexus-0.2.0-UE5.8-Win64.zip
+a7aa08c57dcceaf8a4213fa26b2cd5c438cafa63bc7792a2b7c6fdb4b00667c8  MotionSmithNexus-0.2.0-Source.zip

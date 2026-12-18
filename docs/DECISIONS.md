@@ -16,8 +16,8 @@ Format: **Bağlam → Karar → Sonuç**. Durum: `Kabul` · `Önerildi` · `Değ
 
 ### ADR-003 — Varsayılan read-only, tek yazıcı · Kabul
 **Bağlam:** Birden çok agent'ın aynı projeye yazması veri kaybına yol açar.
-**Karar:** Varsayılan mod `read-only`. `workspace-write` açıkça seçilir, şimdilik yalnızca Codex'e açıktır (sandbox desteği var). Örtüşen workspace'lerde aynı anda tek yazıcı.
-**Sonuç:** Claude Code yazma modu Faz 2'de izin sistemi (F17) oturduktan sonra açılacak. Dosya seviyesinde kilit Faz 3'te (F16).
+**Karar (2026-10-16 kullanıcı talebiyle güncellendi):** Normal Send için `Allow edits` varsayılan olarak açıktır; kullanıcının tercihi saklanır ve provider/konuşma değişiminde sıfırlanmaz. Team review `read-only` kalır. Codex dosya yazabilir; Claude ve Gemini/Antigravity yalnız onaylı Editor yazma araçlarını kullanır. Her Editor yazması onay kartında bekler. Örtüşen workspace'lerde aynı anda tek yazıcı.
+**Sonuç:** Yazma talebi salt okunur moda sessizce düşmez; insan onayı ve transaction sınırı korunur.
 
 ### ADR-004 — Tarayıcı relay kullanıcı yardımlıdır · Kabul
 **Bağlam:** Site DOM'unu otomatik doldurup gönder butonuna basmak kırılgan, sitelerin kullanım koşullarıyla çelişebilir ve güvenlik riski taşır.
@@ -25,8 +25,8 @@ Format: **Bağlam → Karar → Sonuç**. Durum: `Kabul` · `Önerildi` · `Değ
 **Sonuç:** Tarayıcı provider'ları yavaş ve manueldir; ana iş akışı native CLI'lardır.
 
 ### ADR-005 — Harici agent'lar relay protokolüyle bağlanır · Kabul
-**Bağlam:** Antigravity vb. için belgelenmiş bir CLI/SDK varsayılamaz.
-**Karar:** Harici agent'lar `heartbeat / claim / reply` protokolünü konuşan bir connector ile bağlanır (`Bridge/connector.py`).
+**Bağlam:** Özel harici agent'lar için bir CLI/SDK varsayılamaz. Antigravity'nin kurulu `agy` CLI'si ayrıca doğrulanmıştır (2026-10-16).
+**Karar:** Antigravity native `agy` adaptörünü kullanır. Diğer harici agent'lar `external.agent` altında `heartbeat / claim / reply` protokolünü konuşan bir connector ile bağlanır (`Bridge/connector.py`).
 **Sonuç:** Nexus harici agent'ın izinlerini garanti edemez; read-only yalnızca Nexus'un tool vermemesi anlamına gelir.
 
 ### ADR-006 — Özellik listesinin 44'ten 20'ye indirilmesi · Kabul (2026-10-11)
@@ -82,8 +82,8 @@ Format: **Bağlam → Karar → Sonuç**. Durum: `Kabul` · `Önerildi` · `Değ
 
 ### ADR-009 — Gemini native izin ve yazma politikası · Kabul (2026-10-14)
 **Bağlam:** T21 S2 incelemesinde Gemini/agy komutlarının her modda `--dangerously-skip-permissions` kullandığı saptandı. Kurulu agy yardımında tool allowlist/exclude ve çağrıya özel MCP config desteği yok; `--sandbox` yalnız terminal kısıtlarını tarif ediyor. `plan` modunun dosya/shell yazmalarını engellediği kanıtlanmadı. Global MCP config'e otomatik yazmak kullanıcı yapılandırmasını değiştiriyor (S3).
-**Karar:** Gemini için `can_write=false`; `workspace-write` reddedilir. İzin davranışı ve izole çağrı yapılandırması doğrulanana kadar native Gemini işleri read-only dahil başlatılmaz. `--dangerously-skip-permissions` kaldırılır; hazırlanan read-only komut yalnız `--mode plan --sandbox` taşır, ancak bu bayraklar güvenlik kanıtı sayılmaz. Global `~/.gemini/config/mcp_config.json` otomatik güncellenmez. Harici Gemini/Antigravity connector'ları ADR-005 kapsamındaki read-only relay akışını kullanabilir.
-**Sonuç:** Codex sandbox ve Claude kısıtlı tool listesi korunur. Native Gemini'yi yeniden açmak için gerçek kurulu CLI'da dosya oluşturma ve komut çalıştırma retleri kullanıcı tarafından doğrulanmalı, MCP config'in yalnız çağrıya ait olduğu kanıtlanmalıdır. Relay, harici agent'ın dosya izinlerini garanti etmez; Nexus Editor write tool'ları yalnız Editor kimliğiyle verilen insan onayıyla yürütülür.
+**Karar (2026-10-16 kullanıcı onayıyla güncellendi):** Kurulu agy 1.4.0 üzerinde izole custom-agent MCP çağrısı doğrulandı. Agent yalnız `view_file` yerleşik aracını ve çağrıya ait Nexus MCP sunucusunu alır; dosya/shell yazma araçları, subagent'lar ve global customization mirası dışarıda kalır. Sentetik dosya/shell yazma talebinde bu araçlar sunulmadı ve test dosyaları oluşmadı. Read-only MCP sunucusu yazma araçlarını sunmaz; write çağrıları Editor onay kartında bekler. İki modun CLI oturumları ayrıdır. `--dangerously-skip-permissions` kullanılmaz; global MCP config değiştirilmez.
+**Sonuç:** Kullanıcı yalnız bu proje için `~/.gemini/antigravity-cli/settings.json` içinde `mcp(motionsmith-nexus-<proje-kimliği>/*)` iznini onayladı; mevcut dosya varsa ilk yedeği korunur, diğer izinler değiştirilmez. Bu grant başlangıçta/istek sırasında örtük eklenmez. Gemini/Antigravity iki modda sentetik MCP testini geçti; gerçek sahnede yazma/görsel kabul ayrıca doğrulanır. Codex sandbox, Claude tool kısıtları ve Editor kimliğiyle insan onayı korunur.
 
 ---
 
